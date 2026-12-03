@@ -67,7 +67,7 @@ impl ksni::Tray for JelliumTray {
 
 /// `TrayMethods::spawn` is async (ksni's own executor drives the D-Bus
 /// connection on a background thread regardless); this crate runs no async
-/// runtime of its own, so block on it here as `jfn_mpris` does for zbus calls.
+/// runtime of its own, so block on it here.
 pub(crate) fn spawn(tray: JelliumTray) -> Result<Handle<JelliumTray>, ksni::Error> {
     async_io::block_on(tray.spawn())
 }

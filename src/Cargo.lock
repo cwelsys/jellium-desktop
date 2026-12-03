@@ -1178,9 +1178,9 @@ checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-lite"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
 dependencies = [
  "fastrand",
  "futures-core",
@@ -2677,22 +2677,27 @@ dependencies = [
 name = "jfn-linux-util"
 version = "0.1.0-dev"
 dependencies = [
+ "base64",
  "clap",
  "cursor-icon",
  "drm-fourcc",
  "iced_graphics",
  "jfn-input",
  "jfn-mailbox",
+ "jfn-mpv",
+ "jfn-paths",
  "jfn-platform-abi",
+ "jfn-playback",
  "khronos-egl",
  "libloading 0.9.1",
  "nix",
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
  "tiny-skia",
+ "tokio",
  "tracing",
  "xkbcommon 0.9.0",
- "zbus",
+ "zbus 6.6.0",
 ]
 
 [[package]]
@@ -2759,20 +2764,6 @@ name = "jfn-mailbox"
 version = "0.1.0-dev"
 dependencies = [
  "parking_lot 0.13.0",
-]
-
-[[package]]
-name = "jfn-mpris"
-version = "0.1.0-dev"
-dependencies = [
- "async-io",
- "base64",
- "jfn-mpv",
- "jfn-paths",
- "jfn-platform-abi",
- "jfn-playback",
- "parking_lot 0.13.0",
- "zbus",
 ]
 
 [[package]]
@@ -2879,7 +2870,7 @@ version = "0.1.0-dev"
 dependencies = [
  "async-io",
  "ksni",
- "parking_lot",
+ "parking_lot 0.13.0",
  "tracing",
 ]
 
@@ -2905,7 +2896,6 @@ dependencies = [
  "jfn-input",
  "jfn-linux-util",
  "jfn-mailbox",
- "jfn-mpris",
  "jfn-platform-abi",
  "jfn-playback",
  "jfn-wake-event",
@@ -2929,7 +2919,6 @@ name = "jfn-windows"
 version = "0.1.0-dev"
 dependencies = [
  "cef",
- "jfn-compositor-core",
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-mpv",
@@ -2968,7 +2957,6 @@ dependencies = [
  "jfn-input",
  "jfn-linux-util",
  "jfn-mailbox",
- "jfn-mpris",
  "jfn-mpv",
  "jfn-paths",
  "jfn-platform-abi",
@@ -3129,9 +3117,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "ksni"
-version = "0.3.7"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bcc1cb43797140f74b711f1c4a49f48a7a7429f211c5fb78264e7bcd1e99caf"
+checksum = "d49a7ac89853917f01d75f6bac3e7c8e282ae621dd63fbbfc50fe331304fa580"
 dependencies = [
  "arc-swap",
  "async-executor",
@@ -3144,7 +3132,7 @@ dependencies = [
  "pastey",
  "serde",
  "task-local",
- "zbus",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -4894,6 +4882,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -6098,9 +6087,37 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winnow",
- "zbus_macros",
+ "zbus_macros 5.19.0",
  "zbus_names",
  "zvariant",
+]
+
+[[package]]
+name = "zbus"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0ea2f1a9da0558d47969ca08a4bb5397aa0a2d1e700e599c72f2064b2c0abe"
+dependencies = [
+ "async-trait",
+ "bitflags 2.13.2",
+ "endi",
+ "futures-core",
+ "hex",
+ "libc",
+ "ordered-stream",
+ "rustix",
+ "serde",
+ "serde_repr",
+ "socket2",
+ "tokio",
+ "uds_windows",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winnow",
+ "zbus_macros 6.6.0",
+ "zbus_utils",
+ "zcheapstr",
+ "zruntime",
 ]
 
 [[package]]
@@ -6119,6 +6136,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zbus_macros"
+version = "6.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6101224e3a5ff01f23f19510837e30aae926060869781b79f7b230203420c26"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "zbus_utils",
+]
+
+[[package]]
 name = "zbus_names"
 version = "4.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6127,6 +6156,19 @@ dependencies = [
  "serde",
  "winnow",
  "zvariant",
+]
+
+[[package]]
+name = "zbus_utils"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 3.0.10",
+ "winnow",
 ]
 
 [[package]]
@@ -6280,6 +6322,16 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zruntime"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
+dependencies = [
+ "futures-core",
+ "futures-io",
 ]
 
 [[package]]

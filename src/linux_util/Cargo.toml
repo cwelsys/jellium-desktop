@@ -14,18 +14,23 @@ parking_lot.workspace = true
 # The whole crate is `#![cfg(target_os = "linux")]`, so it's an empty rlib
 # elsewhere and the workspace builds uniformly on every platform.
 [target.'cfg(target_os = "linux")'.dependencies]
+base64.workspace = true
 cursor-icon = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive"] }
 drm-fourcc = "2"
 iced_graphics.workspace = true
 jfn-input = { path = "../input" }
 jfn-mailbox = { path = "../mailbox" }
+jfn-mpv = { path = "../mpv" }
+jfn-paths = { path = "../paths" }
 jfn-platform-abi = { path = "../platform_abi" }
+jfn-playback = { path = "../playback" }
 khronos-egl = { version = "6", features = ["dynamic"] }
 libloading = "0.9"
 nix.workspace = true
 thiserror.workspace = true
 tiny-skia = "0.12"
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing.workspace = true
 xkbcommon = "0.9"
 zbus.workspace = true
