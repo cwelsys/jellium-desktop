@@ -813,6 +813,8 @@ struct Services {
     cef: Option<CefInit>,
     shell: Option<crate::shell::Shell>,
     playback: Option<PlaybackCoordination>,
+    #[cfg(target_os = "linux")]
+    tray: Option<jfn_tray::Tray>,
 }
 impl Services {
     /// Services with nothing left to clean up.
@@ -823,6 +825,8 @@ impl Services {
             cef: None,
             shell: None,
             playback: None,
+            #[cfg(target_os = "linux")]
+            tray: None,
         }
     }
 
@@ -869,7 +873,9 @@ impl Services {
         }
         jfn_color::theme::jfn_theme_color_shutdown();
         #[cfg(target_os = "linux")]
-        jfn_tray::stop();
+        if let Some(tray) = self.tray.take() {
+            tray.stop().await;
+        }
         *stopped = self.playback.take().map(PlaybackCoordination::stop);
         if let Err(error) = joined(
             "config save worker",
@@ -945,7 +951,7 @@ struct RunningRuntime<'a> {
 }
 impl RunningRuntime<'_> {
     /// Enable external producers only after all overlay/manager callbacks exist.
-    fn start_ingestion(&self, instance: &Instance) -> Result<(), PlaybackStartError> {
+    async fn start_ingestion(&mut self, instance: &Instance) -> Result<(), PlaybackStartError> {
         plat().media_session().start(instance);
         // A backend that can't hide would offer a dead Hide and, with
         // close-to-tray on, absorb the close into it. Not registering leaves
@@ -953,12 +959,13 @@ impl RunningRuntime<'_> {
         // quits".
         #[cfg(target_os = "linux")]
         if plat().window_visibility().is_some() {
-            jfn_tray::start(jfn_tray::Callbacks {
+            self.resources.services.tray = jfn_tray::start(jfn_tray::Callbacks {
                 activate: crate::visibility::activate,
                 show: crate::visibility::present,
                 quit: || jfn_playback::shutdown::jfn_shutdown_initiate(),
                 available: |v| crate::visibility::set_tray_available(v),
-            });
+            })
+            .await;
         } else {
             tracing::info!(target: "Tray", "no tray: this backend cannot hide the window");
         }
@@ -972,7 +979,7 @@ impl RunningRuntime<'_> {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
-            self.start_ingestion(instance)
+            self.start_ingestion(instance).await
         };
         if let Err(error) = &ingestion {
             tracing::error!(target: "Main", "{error}");
@@ -1317,6 +1324,8 @@ async fn run_app(
             cef: None,
             shell: None,
             playback: None,
+            #[cfg(target_os = "linux")]
+            tray: None,
         },
         native: NativeOwner(Some(PreparedNative { prepared })),
     };

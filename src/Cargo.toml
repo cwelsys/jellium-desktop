@@ -45,7 +45,7 @@ iced_widget = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f
 iced_wgpu = { git = "https://github.com/iced-rs/iced", rev = "b2fbd3cb6289603f8cbbb2387a5242231f509d13", default-features = false, features = ["geometry", "image", "web-colors"] }
 gix = { version = "0.91", default-features = false, features = ["status", "sha1"] }
 interprocess = { version = "2", features = ["tokio"] }
-ksni = { version = "0.3.7", default-features = false, features = ["async-io"] }
+ksni = { version = "0.3.7", default-features = false, features = ["tokio"] }
 libc = "0.2"
 nix = { version = "0.32", features = ["event", "fs", "poll", "signal", "socket", "time", "uio", "user"] }
 objc2 = "0.6"

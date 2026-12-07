@@ -1,8 +1,9 @@
-//! StatusNotifierItem. ksni runs the D-Bus connection on its own thread; this
-//! module builds the item and forwards clicks to the registered callbacks.
+//! StatusNotifierItem. ksni runs the D-Bus connection as a task on the tokio
+//! runtime that spawned it; this module builds the item and forwards clicks to
+//! the registered callbacks.
 
 use ksni::menu::StandardItem;
-use ksni::{Handle, MenuItem, Status, ToolTip, TrayMethods};
+use ksni::{MenuItem, Status, ToolTip};
 
 use crate::Callbacks;
 
@@ -63,11 +64,4 @@ impl ksni::Tray for JelliumTray {
             .into(),
         ]
     }
-}
-
-/// `TrayMethods::spawn` is async (ksni's own executor drives the D-Bus
-/// connection on a background thread regardless); this crate runs no async
-/// runtime of its own, so block on it here.
-pub(crate) fn spawn(tray: JelliumTray) -> Result<Handle<JelliumTray>, ksni::Error> {
-    async_io::block_on(tray.spawn())
 }

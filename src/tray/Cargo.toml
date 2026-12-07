@@ -9,9 +9,7 @@ name = "jfn_tray"
 crate-type = ["rlib"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-async-io = "2"
 ksni.workspace = true
-parking_lot.workspace = true
 tracing.workspace = true
 
 [lints]
