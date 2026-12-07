@@ -22,6 +22,8 @@ const DECORATION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct WlRuntime {
     paint_request: Option<WlPaintOverride>,
     decorations: OnceLock<DecorationGlobals>,
+    /// The probe `early_init` started, until startup has waited for it.
+    decoration_probe: Mutex<Option<crate::decoration_probe::Pending>>,
     window: WindowState,
     core: OnceLock<Mutex<WlState>>,
     buffers: DmabufRegistry,
@@ -43,6 +45,7 @@ impl WlRuntime {
         Box::leak(Box::new(Self {
             paint_request,
             decorations: OnceLock::new(),
+            decoration_probe: Mutex::new(None),
             window: WindowState::new(),
             core: OnceLock::new(),
             buffers: DmabufRegistry::new(),
@@ -138,11 +141,29 @@ impl WlRuntime {
 
     /// Probe for decoration globals. Must run before the mpv proxy rewrites
     /// `WAYLAND_DISPLAY`, or the probe connects to the proxy socket instead of
-    /// the real compositor.
+    /// the real compositor. This starts the probe; the caller that can wait
+    /// awaits [`Self::decorations_probed`] before startup goes on.
     pub(crate) fn probe_decorations(&self) {
-        let _ = self.decorations.set(crate::decoration_probe::probe_bounded(
-            DECORATION_PROBE_TIMEOUT,
-        ));
+        *self.decoration_probe.lock() = match crate::decoration_probe::start() {
+            Ok(pending) => Some(pending),
+            Err(e) => {
+                tracing::warn!(target: "Main", "decoration probe: thread spawn: {e}");
+                None
+            }
+        };
+    }
+
+    /// Waits, within the probe's bound, for the answer of the probe
+    /// [`Self::probe_decorations`] started, and records it.
+    pub(crate) async fn decorations_probed(&self) {
+        let pending = self.decoration_probe.lock().take();
+        let globals = match pending {
+            Some(pending) => {
+                crate::decoration_probe::answer(pending, DECORATION_PROBE_TIMEOUT).await
+            }
+            None => DecorationGlobals::default(),
+        };
+        let _ = self.decorations.set(globals);
     }
 
     /// Probe failure (or a missed [`Self::probe_decorations`]) reads as "no

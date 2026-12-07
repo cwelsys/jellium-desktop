@@ -40,24 +40,42 @@ impl VisibilityCommit {
         VisibilityCommit { visibility, ack }
     }
 
-    /// Blocks until the compositor acknowledged the commit.
-    pub fn acknowledged(self) -> Visibility {
-        (self.ack.0)();
+    /// Resolves once the compositor acknowledged the commit.
+    pub async fn acknowledged(self) -> Visibility {
+        if let Ack::Deferred(wait) = self.ack {
+            wait.await;
+        }
         self.visibility
+    }
+
+    /// `Ok` with the visibility when the platform call applied the change
+    /// before it returned. Otherwise `Err` with the commit, whose
+    /// acknowledgement is still to come.
+    pub fn applied(self) -> Result<Visibility, VisibilityCommit> {
+        match self.ack {
+            Ack::Immediate => Ok(self.visibility),
+            Ack::Deferred(_) => Err(self),
+        }
     }
 }
 
 /// How a backend learns its commit landed.
-pub struct Ack(Box<dyn FnOnce() + Send>);
+pub enum Ack {
+    /// The platform call applied the change before it returned.
+    Immediate,
+    /// Resolves once the compositor acknowledged the commit. The wait is a
+    /// future, so a requester that runs on a runtime awaits it there.
+    Deferred(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+}
 
 impl Ack {
     /// The platform call applied the change before it returned.
     pub fn immediate() -> Ack {
-        Ack(Box::new(|| {}))
+        Ack::Immediate
     }
 
-    /// `wait` blocks until the compositor acknowledged the commit.
-    pub fn deferred(wait: Box<dyn FnOnce() + Send>) -> Ack {
-        Ack(wait)
+    /// `wait` resolves once the compositor acknowledged the commit.
+    pub fn deferred(wait: impl Future<Output = ()> + Send + 'static) -> Ack {
+        Ack::Deferred(Box::pin(wait))
     }
 }

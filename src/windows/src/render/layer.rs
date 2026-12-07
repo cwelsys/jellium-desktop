@@ -1,23 +1,23 @@
-//! One visual and the painter bound to it — the single shape the content view
-//! and the OSR popup both take. A layer owns its painter for its whole life;
-//! nothing checks one out.
+//! One visual and the painter bound to it. The content view and the OSR popup
+//! are each a layer.
 
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use jfn_gpu_paint::{
-    FrameSize, Pixels, PresentFailed, SharedTexture, Surface as Painter, WindowTarget,
+    FrameSize, Pixels, PresentFailed, SharedTexture, Surface as Painter, Surfaces, WindowTarget,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 use windows_core::Interface;
 
-use crate::render::device;
-
 pub(crate) struct Layer {
     visual: IDCompositionVisual,
+    /// The process's wgpu device, which the painter is built on.
+    gpu: Arc<Surfaces>,
     /// `None` only until the first frame builds the swapchain, and again
     /// after a present reported the surface lost.
-    painter: Option<Painter<'static>>,
+    painter: Option<Painter>,
     /// Set by [`Layer::window_target`]: the caller presents to this visual
     /// itself, so no painter is ever built for it and no frame is ever
     /// accepted here.
@@ -28,9 +28,10 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
-    pub(crate) fn new(visual: IDCompositionVisual) -> Layer {
+    pub(crate) fn new(visual: IDCompositionVisual, gpu: Arc<Surfaces>) -> Layer {
         Layer {
             visual,
+            gpu,
             painter: None,
             external: false,
             needs_commit: false,
@@ -49,10 +50,8 @@ impl Layer {
         }
     }
 
-    /// Sever the visual's content and mark the painter for a rebind: wgpu
-    /// binds the swapchain to the visual inside `configure` and nowhere else,
-    /// so an owner-side `SetContent(None)` leaves a painter whose extent never
-    /// moved and whose content is unbound.
+    /// Severs the visual's content and marks the painter for a rebind: wgpu
+    /// binds the swapchain to the visual only inside `configure`.
     pub(crate) fn detach(&mut self) {
         self.clear_content();
         if let Some(painter) = self.painter.as_mut() {
@@ -60,16 +59,10 @@ impl Layer {
         }
     }
 
-    /// Sets the visual's visibility by clipping it to nothing. `SetVisible`
-    /// (`IDCompositionVisual3`) would be simpler, but it's tier-3-only and
-    /// this app's actual target hardware returns `E_NOINTERFACE` from
-    /// `DCompositionCreateDevice3` itself — tier 3 is unsupported outright,
-    /// not just flaky per-visual — so the device stays on the tier-1 API
-    /// (see `device.rs`) and this uses `SetClip`/`SetClip2`, which exist on
-    /// the base `IDCompositionVisual`. Like `SetVisible`, clipping never
-    /// touches the content binding: the swapchain stays bound, so a layer
-    /// shown again presents into the visual it was already bound to, and an
-    /// externally presented layer keeps its content across a hide.
+    /// Sets the visual's visibility by clipping it to nothing, because
+    /// `SetVisible` is tier-3-only (see `device.rs`). Clipping leaves the
+    /// content binding alone, so a layer shown again presents into the visual
+    /// it was already bound to.
     pub(crate) fn set_visible(&self, visible: bool) {
         let result = unsafe {
             if visible {
@@ -129,9 +122,8 @@ impl Layer {
         self.settle(outcome)
     }
 
-    /// Records whether the visual's content binding changed (a configure bound
-    /// the swapchain, or a failure severed it), so the device must `Commit` to
-    /// publish it; plain presents flip the bound swapchain without one.
+    /// Records whether the visual's content binding changed, in which case the
+    /// device must `Commit` to publish it. A plain present needs no commit.
     fn settle<T>(&mut self, outcome: Result<T, PresentFailed>) -> bool {
         match outcome {
             Ok(_presented) => {
@@ -160,13 +152,13 @@ impl Layer {
     }
 
     fn build_painter(&mut self, size: FrameSize) -> bool {
-        let Some(gpu) = device::gpu() else {
-            return false;
-        };
         let Some(visual) = NonNull::new(self.visual.as_raw()) else {
             return false;
         };
-        match gpu.new_surface(WindowTarget::CompositionVisual { visual }, size) {
+        match self
+            .gpu
+            .new_surface(WindowTarget::CompositionVisual { visual }, size)
+        {
             Ok(painter) => {
                 self.painter = Some(painter);
                 true

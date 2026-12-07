@@ -416,30 +416,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calloop"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43b32313e937c8721c9d17ee9bf60699a6402b4b7c2cb6ac1bee0ffcaa4b4e5e"
-dependencies = [
- "bitflags 2.13.2",
- "polling",
- "rustix",
- "tracing",
-]
-
-[[package]]
-name = "calloop-wayland-source"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "138efcf0940a02ebf0cc8d1eff41a1682a46b431630f4c52450d6265876021fa"
-dependencies = [
- "calloop",
- "rustix",
- "wayland-backend",
- "wayland-client",
-]
-
-[[package]]
 name = "cargo-lock"
 version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -962,7 +938,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2565,8 +2541,6 @@ name = "jfn-cef"
 version = "0.1.0-dev"
 dependencies = [
  "cef",
- "crossbeam-channel",
- "crossbeam-utils",
  "gix",
  "jfn-color",
  "jfn-config",
@@ -2585,6 +2559,7 @@ dependencies = [
  "serde_json",
  "slotmap",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2603,13 +2578,13 @@ name = "jfn-config"
 version = "0.1.0-dev"
 dependencies = [
  "gethostname",
- "jfn-mailbox",
  "jfn-paths",
  "jfn-platform-abi",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2617,12 +2592,13 @@ name = "jfn-gpu-paint"
 version = "0.1.0-dev"
 dependencies = [
  "ash",
+ "khronos-egl",
+ "libloading 0.9.1",
  "nix",
  "objc2",
  "objc2-io-surface",
  "objc2-metal",
  "parking_lot 0.13.0",
- "pollster",
  "raw-window-handle",
  "thiserror 2.0.21",
  "tracing",
@@ -2682,8 +2658,8 @@ dependencies = [
  "cursor-icon",
  "drm-fourcc",
  "iced_graphics",
+ "jfn-gpu-paint",
  "jfn-input",
- "jfn-mailbox",
  "jfn-mpv",
  "jfn-paths",
  "jfn-platform-abi",
@@ -2704,12 +2680,12 @@ dependencies = [
 name = "jfn-logging"
 version = "0.1.0-dev"
 dependencies = [
- "jfn-wake-event",
  "memchr",
  "nix",
  "parking_lot 0.13.0",
  "tempfile",
  "time",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -2742,6 +2718,7 @@ dependencies = [
  "objc2-quartz-core",
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -2760,22 +2737,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "jfn-mailbox"
-version = "0.1.0-dev"
-dependencies = [
- "parking_lot 0.13.0",
-]
-
-[[package]]
 name = "jfn-mpv"
 version = "0.1.0-dev"
 dependencies = [
  "bindgen",
- "crossbeam-channel",
  "jfn-color",
  "parking_lot 0.13.0",
  "pkg-config",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -2801,6 +2771,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -2809,15 +2780,13 @@ dependencies = [
 name = "jfn-playback"
 version = "0.1.0-dev"
 dependencies = [
- "crossbeam-channel",
- "crossbeam-utils",
  "jfn-js-json",
  "jfn-mpv",
  "jfn-platform-abi",
- "jfn-wake-event",
  "parking_lot 0.13.0",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -2843,13 +2812,11 @@ dependencies = [
  "jfn-linux-util",
  "jfn-logging",
  "jfn-macos",
- "jfn-mailbox",
  "jfn-mpv",
  "jfn-paths",
  "jfn-platform-abi",
  "jfn-playback",
  "jfn-tray",
- "jfn-wake-event",
  "jfn-wayland",
  "jfn-windows",
  "jfn-x11",
@@ -2875,36 +2842,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "jfn-wake-event"
-version = "0.1.0-dev"
-dependencies = [
- "calloop",
- "nix",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "jfn-wayland"
 version = "0.1.0-dev"
 dependencies = [
- "calloop",
- "calloop-wayland-source",
  "cef",
- "crossbeam-channel",
  "error_reporter",
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-linux-util",
- "jfn-mailbox",
  "jfn-platform-abi",
  "jfn-playback",
- "jfn-wake-event",
  "libloading 0.9.1",
  "nix",
  "parking_lot 0.13.0",
  "smithay-client-toolkit",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "wayland-backend",
  "wayland-client",
@@ -2927,6 +2881,7 @@ dependencies = [
  "jfn-windows-sink",
  "parking_lot 0.13.0",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "windows",
  "windows-core",
@@ -2948,26 +2903,23 @@ name = "jfn-x11"
 version = "0.1.0-dev"
 dependencies = [
  "arc-swap",
- "calloop",
  "cef",
- "crossbeam-channel",
  "gethostname",
  "jfn-compositor-core",
  "jfn-gpu-paint",
  "jfn-input",
  "jfn-linux-util",
- "jfn-mailbox",
  "jfn-mpv",
  "jfn-paths",
  "jfn-platform-abi",
  "jfn-playback",
- "jfn-wake-event",
  "memmap2",
  "nix",
  "parking_lot 0.13.0",
  "slotmap",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "x11rb",
  "xcb",
@@ -3970,12 +3922,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pollster"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
-
-[[package]]
 name = "polycool"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4305,7 +4251,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4737,7 +4683,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4956,7 +4902,6 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
- "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -5675,7 +5620,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

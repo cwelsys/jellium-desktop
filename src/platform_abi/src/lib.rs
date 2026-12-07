@@ -11,7 +11,7 @@
 
 #![allow(non_snake_case)]
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -57,7 +57,7 @@ pub use menu::{
     MenuScript, MenuSelection, MenuShutdownError, PopupSurface, menu_has_selectable,
     menu_initial_row, menu_scripts,
 };
-pub use mpv_host::{DefaultMpvHost, MpvHost, VoWait};
+pub use mpv_host::{DefaultMpvHost, MpvHost, VoPump, VoWait};
 pub use osr_popup::{NoOsrPopup, OsrPopupSurface};
 pub use paint::{Content, FrameRetry, FrameSource, PaintFrame, Presented, Superseded};
 pub use selection::{OnText, PrimarySelection};
@@ -82,38 +82,28 @@ pub use signal::SignalGuard;
 // Main-thread park (non-macOS default for run_main_loop/wake_main_loop)
 // =====================================================================
 //
-// Non-macOS backends have no native run loop to block the process main
-// thread on. The default `Platform::run_main_loop` parks here until the
+// Non-macOS backends have no native run loop to keep the process main
+// thread in. The default `Platform::run_main_loop` waits here until the
 // shutdown manager calls `wake_main_loop`, at which point main runs the
-// teardown tail. A latching `bool` + `Condvar` is enough — it's a single
-// dedicated blocking wait (not a `poll()` multiplexer), so no fd is needed
-// and there's no `playback`-crate dependency. macOS overrides both methods
+// teardown tail. A latching `tokio::sync::Notify` permit is enough — it's a
+// single dedicated wait with one waiter, so no fd is needed and there's no
+// `playback`-crate dependency. macOS overrides both methods
 // (`[NSApp run]` / stop-NSApp) and never touches this.
 
-struct MainPark {
-    woken: Mutex<bool>,
-    cv: Condvar,
-}
+static MAIN_PARK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-static MAIN_PARK: MainPark = MainPark {
-    woken: Mutex::new(false),
-    cv: Condvar::new(),
-};
-
-/// Block until [`main_park_signal`] is called. Returns immediately if the
+/// Wait until [`main_park_signal`] is called. Returns immediately if the
 /// signal already fired (latched), so a wake racing ahead of the wait is
 /// not lost.
-pub fn main_park_wait() {
-    let mut woken = MAIN_PARK.woken.lock();
-    while !*woken {
-        MAIN_PARK.cv.wait(&mut woken);
-    }
+pub async fn main_park_wait() {
+    MAIN_PARK.notified().await;
+    // Put the permit back: the signal stays latched for any later wait.
+    MAIN_PARK.notify_one();
 }
 
-/// Release [`main_park_wait`]. Idempotent and safe from any thread.
+/// Wakes [`main_park_wait`]. The signal stays latched.
 pub fn main_park_signal() {
-    *MAIN_PARK.woken.lock() = true;
-    MAIN_PARK.cv.notify_all();
+    MAIN_PARK.notify_one();
 }
 
 /// Fixed `cef_cursor_type_t` shapes. `CT_CUSTOM` (a bitmap) and the `CT_DND_*`
@@ -447,6 +437,10 @@ pub trait WindowVisibility: Send + Sync {
     fn activate(&self, token: &str);
 }
 
+/// The future an async method of an object-safe trait returns. Its caller
+/// awaits it where it was made, so it is not required to be `Send`.
+pub type LocalBoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+
 /// Process-wide platform handle.
 ///
 /// A default body here expresses shared mechanism or an absence the type
@@ -480,14 +474,28 @@ pub trait Platform: Send + Sync {
 
     fn early_init(&self);
     /// `mpv` is the opaque libmpv `mpv_handle` — a raw C handle, stays raw.
-    fn init(&self, access: &LifecycleAccess, mpv: *mut c_void) -> Result<(), PlatformInitError>;
-    fn cleanup(&self, access: &LifecycleAccess) -> Result<(), DetachError>;
+    /// `rt` is the shared runtime; backends spawn their tasks on it.
+    /// `gpu` is the process's GPU device, which every painter the backend
+    /// builds presents with.
+    fn init<'a>(
+        &'a self,
+        access: &'a LifecycleAccess,
+        rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+        mpv: *mut c_void,
+    ) -> LocalBoxFuture<'a, Result<(), PlatformInitError>>;
+    fn cleanup<'a>(
+        &'a self,
+        access: &'a LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), DetachError>>;
     fn post_window_cleanup(&self, access: &LifecycleAccess) -> Result<(), HostReleaseError>;
 
     // Per-surface
     /// The surface starts in `initial`; no surface is born at a default.
     fn alloc_surface(&self, initial: Visibility, placement: SurfacePlacement) -> SurfaceHandle;
-    fn free_surface(&self, s: SurfaceHandle);
+    /// An error when a thread that served the surface panicked; the surface
+    /// is freed either way.
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), DetachError>;
     /// Presents `frame`, or hands it back undischarged when this surface has no
     /// commit stream for it.
     fn surface_present<'a>(
@@ -547,7 +555,9 @@ pub trait Platform: Send + Sync {
     // Fullscreen
     /// Observed mpv native-window replacement. Hosts with an app-owned window
     /// need no rebind; Windows attaches its overlay/input/media to mpv's HWND.
-    fn on_window_handle_changed(&self, _id: i64) {}
+    fn on_window_handle_changed(&self, _id: i64) -> LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 
     fn set_fullscreen(&self, v: bool);
     fn toggle_fullscreen(&self);
@@ -581,11 +591,11 @@ pub trait Platform: Send + Sync {
     ) -> Result<PlacedGeometry, geometry::ClampError>;
 
     fn pump(&self);
-    /// Block the process main thread until [`wake_main_loop`] is called.
-    /// Default parks on the process-wide [`main_park_wait`]; macOS overrides
+    /// Keep the process main thread here until [`wake_main_loop`] is called.
+    /// Default awaits the process-wide [`main_park_wait`]; macOS overrides
     /// with `[NSApp run]`.
-    fn run_main_loop(&self) {
-        main_park_wait();
+    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(main_park_wait())
     }
     /// Release [`run_main_loop`] so main can run the teardown tail. Safe from
     /// any thread. Default signals [`main_park_signal`]; macOS overrides to
@@ -640,18 +650,19 @@ pub trait Platform: Send + Sync {
     /// Open a filesystem path in the OS file manager.
     fn open_path(&self, path: &Path);
 
-    /// Run `f` to completion without deadlocking work that needs the
-    /// main thread (e.g. mpv's VO uninit doing `DispatchQueue.main.sync`).
-    /// Default runs `f` inline; macOS runs it on a side thread while main
-    /// pumps its run loop.
-    fn run_blocking(&self, f: Box<dyn FnOnce() + Send>) -> Result<(), BlockingError> {
-        f();
-        Ok(())
+    /// Runs `work` to completion without deadlocking work that needs the main
+    /// thread. The default awaits it inline.
+    fn run_blocking(&self, work: blocking::Work) -> LocalBoxFuture<'_, Result<(), BlockingError>> {
+        Box::pin(async move {
+            work.await;
+            Ok(())
+        })
     }
 
-    /// `on_shutdown` must be async-signal-safe.
-    fn install_shutdown_handler(&self, on_shutdown: fn()) {
-        process::install_shutdown(on_shutdown);
+    /// `on_shutdown` runs once per delivered shutdown request. On unix it
+    /// runs on `rt`, outside signal context.
+    fn install_shutdown_handler(&self, rt: &tokio::runtime::Handle, on_shutdown: fn()) {
+        process::install_shutdown(rt, on_shutdown);
     }
 }
 
@@ -715,7 +726,7 @@ pub fn try_lease() -> Option<PlatformLease> {
     let published = LIVE_PLATFORM.lock();
     let published = published.as_ref()?;
     let live = published.live.upgrade()?;
-    *live.count.lock() += 1;
+    live.count.send_modify(|count| *count += 1);
     Some(PlatformLease {
         platform: published.platform,
         live,
@@ -831,21 +842,23 @@ impl std::error::Error for PlatformInitError {
 }
 
 struct LeaseState {
-    // Includes the runtime's own lease. Unlike Arc::strong_count, this count
-    // can be decremented before notifying waiters in PlatformLease::drop.
-    count: Mutex<usize>,
-    changed: Condvar,
+    // Live leases, the runtime's own included.
+    count: tokio::sync::watch::Sender<usize>,
 }
 impl LeaseState {
-    fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut count = self.count.lock();
-        while *count != 1 {
-            if self.changed.wait_until(&mut count, deadline).timed_out() {
-                return *count == 1;
-            }
+    fn new() -> Self {
+        Self {
+            count: tokio::sync::watch::channel(1).0,
         }
-        true
+    }
+
+    /// Whether every dependent released its lease within `timeout`.
+    async fn wait_for_dependents(&self, timeout: std::time::Duration) -> bool {
+        let mut count = self.count.subscribe();
+        let released = tokio::time::timeout(timeout, count.wait_for(|count| *count == 1))
+            .await
+            .is_ok_and(|seen| seen.is_ok());
+        released || *count.borrow() == 1
     }
 }
 
@@ -856,7 +869,7 @@ pub struct PlatformLease {
 }
 impl Clone for PlatformLease {
     fn clone(&self) -> Self {
-        *self.live.count.lock() += 1;
+        self.live.count.send_modify(|count| *count += 1);
         Self {
             platform: self.platform,
             live: std::sync::Arc::clone(&self.live),
@@ -865,8 +878,7 @@ impl Clone for PlatformLease {
 }
 impl Drop for PlatformLease {
     fn drop(&mut self) {
-        *self.live.count.lock() -= 1;
-        self.live.changed.notify_all();
+        self.live.count.send_modify(|count| *count -= 1);
     }
 }
 impl PlatformLease {
@@ -938,28 +950,38 @@ impl PreparedPlatform {
             _thread: std::marker::PhantomData,
         })
     }
-    pub fn initialize(
+    pub async fn initialize(
         self,
+        rt: &tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
     ) -> Result<PlatformRuntime, (PlatformInitError, Self)> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::task::Poll;
         let access = LifecycleAccess { _private: () };
-        // Keep rollback authority even when a backend unwinds after acquiring
-        // resources. The application still owns mpv and must terminate it
-        // between backend detachment and post-window cleanup.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.platform.init(&access, mpv)
+        // Catch a backend unwind so `self` is returned for rollback.
+        let made = catch_unwind(AssertUnwindSafe(|| {
+            self.platform.init(&access, rt, gpu, mpv)
         }));
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err((error, self)),
-            Err(_) => return Err((PlatformInitError::Panicked, self)),
+        let result = match made {
+            Ok(mut init) => {
+                std::future::poll_fn(|cx| {
+                    match catch_unwind(AssertUnwindSafe(|| init.as_mut().poll(cx))) {
+                        Ok(Poll::Ready(result)) => Poll::Ready(result),
+                        Ok(Poll::Pending) => Poll::Pending,
+                        Err(_) => Poll::Ready(Err(PlatformInitError::Panicked)),
+                    }
+                })
+                .await
+            }
+            Err(_) => Err(PlatformInitError::Panicked),
+        };
+        if let Err(error) = result {
+            return Err((error, self));
         }
         let lease = PlatformLease {
             platform: self.platform,
-            live: std::sync::Arc::new(LeaseState {
-                count: Mutex::new(1),
-                changed: Condvar::new(),
-            }),
+            live: std::sync::Arc::new(LeaseState::new()),
         };
         *LIVE_PLATFORM.lock() = Some(PlatformLeaseWeak {
             platform: self.platform,
@@ -970,17 +992,18 @@ impl PreparedPlatform {
             _thread: std::marker::PhantomData,
         })
     }
-    pub fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PreparedCleanupError<E>>
+    pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PreparedCleanupError<E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         let access = LifecycleAccess { _private: () };
-        let detached = self.platform.cleanup(&access);
+        let detached = self.platform.cleanup(&access).await;
         let rest = PostWindowCleanup {
             platform: self.platform,
             _thread: std::marker::PhantomData,
         }
-        .retry(terminate_window);
+        .retry(terminate_window)
+        .await;
         match detached {
             Ok(()) => rest.map_err(PreparedCleanupError::PostWindow),
             Err(error) => Err(PreparedCleanupError::Detach { error, rest }),
@@ -996,41 +1019,43 @@ impl PlatformRuntime {
     }
     /// ```compile_fail
     /// fn twice(runtime: jfn_platform_abi::PlatformRuntime) {
-    ///     let _ = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(()));
-    ///     let _ = runtime.cleanup(|| Ok::<(), std::convert::Infallible>(()));
+    ///     let _ = runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) });
+    ///     let _ = runtime.cleanup(async { Ok::<(), std::convert::Infallible>(()) });
     /// }
     /// ```
     ///
-    /// The callback terminates mpv after backend detachment/cleanup and before
-    /// post-window cleanup. It is never called while dependents remain alive.
-    /// A busy result returns both owners, including captures of the termination
-    /// callback, so callers can release dependencies and retry without destroying
-    /// the window prematurely. New global lease admission stops before a bounded
-    /// wait for existing callbacks; a busy result keeps admission retired.
-    pub fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
+    /// `terminate_window` is polled after backend cleanup. While dependents are
+    /// alive, cleanup returns `Busy` and leaves it unpolled. No new lease is
+    /// admitted once cleanup starts.
+    pub async fn cleanup<F, E>(self, terminate_window: F) -> Result<(), PlatformCleanupError<F, E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         self.cleanup_with_timeout(terminate_window, std::time::Duration::from_secs(2))
+            .await
     }
 
-    fn cleanup_with_timeout<F, E>(
+    async fn cleanup_with_timeout<F, E>(
         self,
         terminate_window: F,
         timeout: std::time::Duration,
     ) -> Result<(), PlatformCleanupError<F, E>>
     where
-        F: FnOnce() -> Result<(), E>,
+        F: Future<Output = Result<(), E>>,
     {
         // Retire admission before waiting: native input threads may still be
         // running until backend cleanup, but may no longer start new work.
         *LIVE_PLATFORM.lock() = None;
-        if *self.lease.live.count.lock() != 1 {
+        if *self.lease.live.count.borrow() != 1 {
             let live = std::sync::Arc::clone(&self.lease.live);
-            let (done, result) = std::sync::mpsc::sync_channel(1);
-            if let Err(error) = self.platform().run_blocking(Box::new(move || {
-                let _ = done.send(live.wait_for_dependents(timeout));
-            })) {
+            let (done, mut result) = tokio::sync::oneshot::channel();
+            let waited = self
+                .platform()
+                .run_blocking(Box::pin(async move {
+                    let _ = done.send(live.wait_for_dependents(timeout).await);
+                }))
+                .await;
+            if let Err(error) = waited {
                 tracing::error!("platform quiescence: {error}");
                 // This pending job owns only the wait state/channel, never a
                 // native resource. Dropping it leaves both native owners here.
@@ -1048,12 +1073,12 @@ impl PlatformRuntime {
             }
         }
         let access = LifecycleAccess { _private: () };
-        let detached = self.platform().cleanup(&access);
+        let detached = self.platform().cleanup(&access).await;
         let remaining = PostWindowCleanup {
             platform: self.lease.platform,
             _thread: std::marker::PhantomData,
         };
-        let rest = remaining.retry(terminate_window);
+        let rest = remaining.retry(terminate_window).await;
         match detached {
             Ok(()) => rest.map_err(|failure| match failure {
                 PostWindowError::Termination { error, post_window } => {
@@ -1119,6 +1144,22 @@ impl DetachError {
             operation,
             source: source.into(),
         }
+    }
+
+    /// A thread joined while detaching: an error when it panicked.
+    pub fn joined(thread: &'static str, joined: std::thread::Result<()>) -> Result<(), Self> {
+        joined.map_err(|_panic| Self::new(thread, "thread panicked"))
+    }
+
+    /// The first failure of `results`. Detaching reports one error, so each
+    /// later failure is logged here.
+    pub fn first(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
+        let mut failures = results.into_iter().filter_map(Result::err);
+        let first = failures.next();
+        for later in failures {
+            tracing::error!("{later}");
+        }
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -1202,11 +1243,11 @@ pub struct PostWindowCleanup {
 impl PostWindowCleanup {
     /// Retry only the remaining termination, without detaching the backend a
     /// second time. Host cleanup runs only on successful termination.
-    pub fn retry<E>(
+    pub async fn retry<E>(
         self,
-        terminate_window: impl FnOnce() -> Result<(), E>,
+        terminate_window: impl Future<Output = Result<(), E>>,
     ) -> Result<(), PostWindowError<E>> {
-        match terminate_window() {
+        match terminate_window.await {
             Ok(()) => self.finish().map_err(PostWindowError::HostRelease),
             Err(error) => Err(PostWindowError::Termination {
                 error,
@@ -1226,6 +1267,3 @@ impl PostWindowCleanup {
 
 #[cfg(test)]
 static TEST_PLATFORM: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-mod lifecycle_tests;

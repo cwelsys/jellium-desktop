@@ -1,33 +1,19 @@
 //! DirectComposition presenter.
 //!
-//! Every frame CEF produces is presented 1:1 under a composition visual. The
-//! composition target is the mpv HWND, so DWM clips a frame wider or taller
-//! than the window and a frame smaller than it leaves the window's own
-//! background beyond its edges. No frame is judged against a window size, and
-//! the renderer holds no size state at all: a mis-sized frame is a
-//! one-frame-old picture, corrected by the next paint after the window-changed
-//! wakeup resizes CEF.
+//! Every frame CEF produces is presented 1:1 under a composition visual whose
+//! target is the mpv HWND. The renderer holds no size state: a mis-sized frame
+//! is corrected by the next paint after the window-changed wakeup resizes CEF.
 //!
-//! Should DWM's window clip ever prove insufficient, the fallback is
-//! `IDCompositionVisual::SetClip2` on the root visual, set to the client rect
-//! from `crate::window::client_extent`.
-//!
-//! Threading. `STATE` is the process's DirectComposition serialization point:
-//! every visual-tree call, every swapchain build, and every present happens
-//! under it, each entry point taking it exactly once. That is only sound
-//! while no window-message thread enters this module — `alloc`, `free`,
-//! `apply_stack`, `set_visibility`, `present` and the popup entry points all
-//! run on the CEF UI thread and are already serialized by it, leaving `init` and
-//! `cleanup` on the app main thread at the process edges as the sole
-//! cross-thread contention, where waiting out an in-flight `configure` costs
-//! nothing. The WndProc hook in `crate::platform` must therefore stay
-//! republish-only; routing any window message into the renderer would put a
-//! GPU wait in front of the window's message queue.
+//! Threading. Every visual-tree call, swapchain build and present happens under
+//! `STATE`, and each entry point takes it once. No window-message thread may
+//! enter this module: that would put a GPU wait in front of the window's
+//! message queue.
 
 mod device;
 mod layer;
 
 use std::ffi::c_int;
+use std::sync::Arc;
 
 use jfn_gpu_paint::{FrameSize, Pixels, WindowTarget};
 use jfn_platform_abi::{
@@ -56,10 +42,8 @@ pub(crate) enum Part {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct SurfaceId(u64);
 
-/// One CEF surface. The only constructor builds both visuals, nests the popup
-/// under the content visual, and parents the content visual to the root, so
-/// an `Entry` that exists is a surface that is in the tree with its popup
-/// nested — neither is a rule the rest of the module has to keep.
+/// One CEF surface: a content visual parented to the root, with the popup
+/// visual nested under it.
 struct Entry {
     id: SurfaceId,
     content: Layer,
@@ -78,8 +62,8 @@ impl Entry {
         }
         Ok(Entry {
             id,
-            content: Layer::new(content),
-            popup: Layer::new(popup),
+            content: Layer::new(content, Arc::clone(devices.paint_device())),
+            popup: Layer::new(popup, Arc::clone(devices.paint_device())),
         })
     }
 
@@ -133,27 +117,21 @@ impl Registry {
     }
 }
 
-// SAFETY: `Registry` holds DirectComposition interface pointers, which COM
-// marks apartment-bound. DComp objects are in fact free-threaded (documented
-// "DirectComposition and multithreading": any thread may call them, the
-// device serializing internally), so moving them across threads is sound; the
-// mutual exclusion this module additionally relies on comes from `STATE`'s
-// Mutex plus the threading contract in the module doc — every entry point
-// takes the lock exactly once, and no window-message thread enters.
+// SAFETY: `Registry` holds DirectComposition interface pointers. DComp objects
+// are free-threaded, so moving them across threads is sound, and `STATE`'s
+// mutex serializes every use.
 unsafe impl Send for Registry {}
 
 static STATE: Mutex<Registry> = Mutex::new(Registry::new());
 
-/// Build the DComp device, HWND target, and root visual. Partial device state
-/// is dropped on failure; errors retain the native operation's cause.
-pub(crate) fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError> {
+/// Build the DComp device, HWND target, and root visual, and take the
+/// process's wgpu device `gpu` for every layer's swapchain. Partial device
+/// state is dropped on failure; errors retain the native operation's cause.
+pub(crate) fn init(
+    hwnd: HWND,
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
-    if !jfn_gpu_paint::any_adapter() {
-        return Err(Error::backend(
-            "DirectComposition adapter selection",
-            "no usable GPU adapter",
-        ));
-    }
     let mut st = STATE.lock();
     if st.devices.is_some() {
         return Err(Error::backend(
@@ -162,17 +140,16 @@ pub(crate) fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError
         ));
     }
     st.devices = Some(
-        Devices::create(hwnd)
+        Devices::create(hwnd, gpu)
             .map_err(|e| Error::backend("DirectComposition device creation", e))?,
     );
     Ok(())
 }
 
-/// Point the composition target at a replacement mpv VO window. The visual
-/// tree and surfaces are kept; only the HWND target is recreated.
-pub(crate) fn rebind(hwnd: HWND) -> windows_core::Result<()> {
+#[allow(clippy::await_holding_lock)] // the guard spans the retry by design
+pub(crate) async fn rebind(hwnd: HWND) -> windows_core::Result<()> {
     if let Some(devices) = STATE.lock().devices.as_mut() {
-        devices.rebind(hwnd)?;
+        devices.rebind(hwnd).await?;
     }
     Ok(())
 }

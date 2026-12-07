@@ -6,9 +6,9 @@
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::Receiver;
 use jfn_mpv::{Event, PropertyValue};
 use jfn_platform_abi::{ExtentError, LogicalSize, Scale, WindowStateError};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::ffi::post as post_input;
 use crate::ingest::{
@@ -56,21 +56,28 @@ impl IngestCtx for PlatformCtx<'_> {
 // Dispatch
 // ---------------------------------------------------------------------
 
-fn dispatch(outs: Vec<IngestOut>) -> u8 {
+/// Returns the ingest flags and, when mpv replaced its window, the new handle.
+fn dispatch(outs: Vec<IngestOut>) -> (u8, Option<i64>) {
     let mut flags = 0u8;
+    let mut replaced = None;
     for o in outs {
         match o {
             IngestOut::Input(i) => post_input(i),
-            IngestOut::WindowHandleChanged(id) => {
-                if let Some(lease) = jfn_platform_abi::try_lease() {
-                    lease.platform().on_window_handle_changed(id);
-                }
-            }
+            IngestOut::WindowHandleChanged(id) => replaced = Some(id),
             IngestOut::WindowExtentChanged => jfn_platform_abi::notify_window_changed(),
             IngestOut::Shutdown => flags |= INGEST_FLAG_SHUTDOWN,
         }
     }
-    flags
+    (flags, replaced)
+}
+
+/// Hands a replaced window handle to the platform and waits for its rebind.
+async fn rebind_window(replaced: Option<i64>) {
+    if let Some(id) = replaced
+        && let Some(lease) = jfn_platform_abi::try_lease()
+    {
+        lease.platform().on_window_handle_changed(id).await;
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -90,12 +97,14 @@ pub fn jfn_playback_window_id() -> Option<i64> {
     state().window_id()
 }
 
-pub fn jfn_playback_ingest_mpv_event_owned(
+pub async fn jfn_playback_ingest_mpv_event_owned(
     event: &Event,
     platform: &dyn jfn_platform_abi::Platform,
 ) -> Result<u8, IngestError> {
     let outs = ingest_event_for_ffi(event, state(), &PlatformCtx(platform))?;
-    Ok(dispatch(outs))
+    let (flags, replaced) = dispatch(outs);
+    rebind_window(replaced).await;
+    Ok(flags)
 }
 
 pub fn jfn_playback_reconcile_window_mode() -> Result<(), WindowModeError> {
@@ -127,11 +136,12 @@ fn post_window_mode(fullscreen: bool, maximized: bool) -> Result<(), IngestError
         return Ok(());
     };
     let ctx = PlatformCtx(lease.platform());
+    // Neither property reports a replaced window, so nothing is left to await.
     let outs =
         ingest_property_for_ffi(FULLSCREEN, &PropertyValue::Flag(fullscreen), state(), &ctx)?;
-    dispatch(outs);
+    let _ = dispatch(outs);
     let outs = ingest_property_for_ffi(WINDOW_MAX, &PropertyValue::Flag(maximized), state(), &ctx)?;
-    dispatch(outs);
+    let _ = dispatch(outs);
     Ok(())
 }
 
@@ -344,6 +354,18 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
     let Some(handle) = jfn_mpv::boot::current_handle() else {
         return false;
     };
+    // The ingest thread's private runtime; the timer is for the platform's
+    // bounded rebind to a replaced window.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[playback] failed to build mpv ingest runtime: {e}");
+            return false;
+        }
+    };
     let (events, rx) = match jfn_mpv::EventLoop::spawn(handle) {
         Ok(pair) => pair,
         Err(e) => {
@@ -353,7 +375,7 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
     };
     let join = match thread::Builder::new()
         .name("jfn-mpv-ingest".into())
-        .spawn(move || ingest_events(rx))
+        .spawn(move || rt.block_on(ingest_events(rx)))
     {
         Ok(join) => join,
         Err(e) => {
@@ -368,18 +390,21 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
     true
 }
 
-/// Stop the drain loop, then join the ingest thread. Idempotent.
-pub fn jfn_playback_stop_mpv_event_thread() {
+/// Stop the drain loop, then join the ingest thread. Idempotent. An error is
+/// the panic of either thread.
+pub fn jfn_playback_stop_mpv_event_thread() -> std::thread::Result<()> {
     let entry = event_thread_slot().lock().take();
-    let Some(mut t) = entry else { return };
-    t.events.stop();
-    if let Some(join) = t.join.take() {
-        let _ = join.join();
-    }
+    let Some(mut t) = entry else { return Ok(()) };
+    let events = t.events.stop();
+    let ingest = t.join.take().map_or(Ok(()), std::thread::JoinHandle::join);
+    events.and(ingest)
 }
 
-fn ingest_events(rx: Receiver<Event>) {
-    for event in rx {
+/// Body of the ingest thread. It makes synchronous platform calls, so it
+/// keeps its own thread; the body is one async loop on that thread's private
+/// runtime.
+async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
+    while let Some(event) = rx.recv().await {
         if let Event::PropertyChange { id, ref value, .. } = event
             && id == crate::ingest::observe_id::FULLSCREEN
             && let PropertyValue::Flag(f) = value
@@ -391,7 +416,9 @@ fn ingest_events(rx: Receiver<Event>) {
         };
         match ingest_event_for_ffi(&event, state(), &PlatformCtx(lease.platform())) {
             Ok(outs) => {
-                if dispatch(outs) & INGEST_FLAG_SHUTDOWN != 0 {
+                let (flags, replaced) = dispatch(outs);
+                rebind_window(replaced).await;
+                if flags & INGEST_FLAG_SHUTDOWN != 0 {
                     invoke_shutdown_handler();
                     return;
                 }

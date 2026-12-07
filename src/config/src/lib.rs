@@ -1,4 +1,3 @@
-use jfn_mailbox::Mailbox;
 use jfn_platform_abi::{
     LogicalSize, PhysicalSize, ScreenName, WindowDecorations, WindowPlacement, WindowPos,
 };
@@ -10,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
+use tokio::sync::Notify;
 
 mod hardware_decode;
 pub use hardware_decode::{HWDEC_DEFAULT, Hwdec, UnknownHwdec, hwdec_options};
@@ -389,8 +389,8 @@ static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 // Single persistent background save worker. save_async() coalesces into
 // SavePending::data (only the newest snapshot survives); the worker wakes,
-// writes the latest snapshot, then sleeps. Shutdown drains any queued write
-// and joins the thread so nothing is lost at exit.
+// writes the latest snapshot, then waits again. Shutdown drains any queued
+// write and joins the thread so nothing is lost at exit.
 
 /// Coalescing slot for the background writer: only the newest snapshot
 /// survives, and `stop` both drains the slot and ends the worker.
@@ -401,7 +401,10 @@ struct SavePending {
 }
 
 struct SaveWorker {
-    mailbox: Mailbox<SavePending>,
+    pending: Mutex<SavePending>,
+    /// Signalled after every change to `pending` the worker must see. A
+    /// signal sent while the worker is writing is kept for its next wait.
+    wake: Notify,
     /// `Some` exactly while the worker thread is running; taken by shutdown.
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -410,23 +413,36 @@ static SAVE_WORKER: OnceLock<SaveWorker> = OnceLock::new();
 
 fn save_worker() -> &'static SaveWorker {
     SAVE_WORKER.get_or_init(|| SaveWorker {
-        mailbox: Mailbox::new(SavePending {
+        pending: Mutex::new(SavePending {
             data: None,
             path: PathBuf::new(),
             stop: false,
         }),
+        wake: Notify::new(),
         handle: Mutex::new(None),
     })
 }
 
-fn save_worker_loop(w: &'static SaveWorker) {
-    // A stop with a snapshot still queued writes it, then exits on the next
-    // pass with an empty slot.
-    while let Some((data, path)) = w.mailbox.wait(
-        |p| p.data.is_some() || p.stop,
-        |p| p.data.take().map(|d| (d, p.path.clone())),
-    ) {
-        save_data(&path, &data);
+/// The body of the worker's own thread (the writes block), run as one async
+/// loop on that thread's private runtime; its only wait is on `wake`.
+async fn save_worker_loop(w: &'static SaveWorker) {
+    loop {
+        // A stop with a snapshot still queued writes it, then exits on the
+        // next pass with an empty slot.
+        let next = {
+            let mut p = w.pending.lock();
+            match p.data.take() {
+                Some(data) => Some((data, p.path.clone())),
+                None if p.stop => return,
+                None => None,
+            }
+        };
+        match next {
+            Some((data, path)) => {
+                save_data(&path, &data);
+            }
+            None => w.wake.notified().await,
+        }
     }
 }
 
@@ -490,34 +506,35 @@ pub fn settings_save_async() {
     // enqueue and the JoinHandle store can't observe a started worker before
     // the thread actually exists.
     let mut handle = w.handle.lock();
-    let queued = w.mailbox.update(|p| {
+    {
+        let mut p = w.pending.lock();
         if p.stop {
-            return false;
+            return;
         }
         p.data = Some(snap);
         p.path = path;
-        true
-    });
-    if queued && handle.is_none() {
-        *handle = Some(thread::spawn(|| save_worker_loop(save_worker())));
+    }
+    w.wake.notify_one();
+    if handle.is_none() {
+        match tokio::runtime::Builder::new_current_thread().build() {
+            Ok(rt) => *handle = Some(thread::spawn(move || rt.block_on(save_worker_loop(w)))),
+            Err(e) => eprintln!("[config] save worker runtime failed: {e}"),
+        }
     }
 }
 
 /// Stop the background save worker after draining any pending write. Safe to
 /// call if the worker was never started; safe to call multiple times.
-pub fn settings_shutdown_save_worker() {
+pub fn settings_shutdown_save_worker() -> thread::Result<()> {
     let Some(w) = SAVE_WORKER.get() else {
-        return;
+        return Ok(());
     };
-    if !w.mailbox.update(|p| !std::mem::replace(&mut p.stop, true)) {
-        return;
+    if std::mem::replace(&mut w.pending.lock().stop, true) {
+        return Ok(());
     }
+    w.wake.notify_one();
     let handle = w.handle.lock().take();
-    if let Some(h) = handle
-        && let Err(e) = h.join()
-    {
-        eprintln!("[config] save worker panicked: {e:?}");
-    }
+    handle.map_or(Ok(()), JoinHandle::join)
 }
 
 macro_rules! string_accessors {

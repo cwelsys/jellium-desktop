@@ -1,44 +1,23 @@
 //! X11 proxy mpv connects to instead of the real server.
 //!
-//! It binds a fresh display socket, points mpv's `DISPLAY` at it (via env,
-//! before `mpv_create`), and forwards every byte — and every `SCM_RIGHTS` fd —
-//! to the real server. Forwarding ancillary fds is mandatory: mpv's gpu VO
-//! (DRI3/Present) and MIT-SHM pass dmabuf/shm fds over the socket, so a
-//! byte-only splice would break video.
+//! It binds a fresh display socket, points mpv's `DISPLAY` at it and forwards
+//! every byte and every `SCM_RIGHTS` fd to the real server. mpv's gpu VO and
+//! MIT-SHM pass fds over the socket, so the fds must be forwarded too.
 //!
-//! Both directions are framed. The app is the sole windowing authority; mpv
-//! keeps only rendering, and the proxy enforces that:
+//! The app is the sole windowing authority, so the proxy rewrites what mpv
+//! sends ([`ReqParser`]):
+//! - `ConfigureWindow`/`CirculateWindow` on mpv's embed sub-window become
+//!   no-ops, so only the app sizes and stacks it;
+//! - the `cursor` value of `ChangeWindowAttributes` and XFixes
+//!   `HideCursor`/`ShowCursor` are dropped, so the video area inherits the
+//!   host cursor;
+//! - a root-parented `CreateWindow` gets `override_redirect`, and
+//!   `SetInputFocus`, a root-parented `ConfigureWindow` and `_NET_WM_STATE`
+//!   traffic become no-ops. mpv runs embedded, so none of these normally fire.
 //!
-//! Client→server ([`ReqParser`]) — enforcement:
-//! - capture mpv's embed sub-window from `CreateWindow` parented to the
-//!   app's video host, solely to key the rewrites below (the geometry
-//!   thread discovers the window independently, via `CreateNotify` on the
-//!   video host, and sizes it in the same batch as the host and overlays);
-//! - neutralize `ConfigureWindow`/`CirculateWindow` on the embed sub-window
-//!   (this includes mpv's raise — stack mode is a `ConfigureWindow` value),
-//!   so only the app sizes and stacks it;
-//! - strip the `cursor` value from `ChangeWindowAttributes` and neutralize
-//!   XFixes `HideCursor`/`ShowCursor`, so the video area inherits the
-//!   app-controlled host cursor (a cursor attribute applies whenever the
-//!   pointer is over the window, regardless of event selection).
-//!
-//! Client→server — defensive backstop (mpv runs embedded and skips all WM
-//! interaction, so in normal operation none of these fire):
-//! - force `override_redirect` on a root-parented `CreateWindow`, so the WM
-//!   never manages an mpv top-level (not even a taskbar-entry flash);
-//! - neutralize mpv's `SetInputFocus` to `NoOperation`, so mpv can't steal
-//!   keyboard focus from the app top-level;
-//! - neutralize `ConfigureWindow` on a root-parented mpv window, so only
-//!   the app ever moves/resizes toplevel geometry;
-//! - neutralize `_NET_WM_STATE` traffic (`ChangeProperty` on an mpv
-//!   top-level, fullscreen `SendEvent` client messages), so fullscreen flows
-//!   only through the app's toplevel path.
-//!
-//! Server→client ([`EventFramer`]) — coalescing: drop a video-host
-//! `ConfigureNotify` whose size differs from the geometry the app last
-//! published ([`publish_host_geometry`]). Every reconcile publishes and then
-//! resizes the host, so a matching notify always follows; mpv sees one
-//! settled notify per reconcile instead of the full drag burst.
+//! Toward mpv ([`EventFramer`]), a video-host `ConfigureNotify` is dropped when
+//! its size differs from the geometry the app last published
+//! ([`publish_host_geometry`]).
 
 use std::borrow::Cow;
 use std::io::{self, IoSlice, IoSliceMut, Write};
@@ -49,15 +28,16 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
-use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, Mode, PostAction};
 use nix::errno::Errno;
 use nix::sys::socket::{
     ControlMessage, ControlMessageOwned, MsgFlags, Shutdown, recvmsg, send, sendmsg, shutdown,
 };
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 use x11rb::connection::Connection as _;
 use x11rb::reexports::x11rb_protocol::errors::ParseError;
 use x11rb::reexports::x11rb_protocol::parse_display::{
@@ -105,13 +85,16 @@ enum DisplayEpoch {
     RealRestored,
 }
 
-/// Sockets, temp files, and the accept thread are cleaned up on `Drop`, so an
+/// Sockets, temp files, and the accept task are cleaned up on `Drop`, so an
 /// unwinding path can't leak them. The `DISPLAY`/`XAUTHORITY` restore is *not*
 /// a drop-time concern: it happens mid-life, once mpv has connected, via
 /// [`restore_real_display`].
 struct ProxyState {
-    accept_thread: Option<JoinHandle<()>>,
-    stop: calloop::ping::Ping,
+    /// The accept loop, a task on the shared runtime; [`stop`] awaits it.
+    acceptor: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the accept loop. A notification sent before the loop waits is
+    /// kept as a permit, so a stop is never lost.
+    stop: Arc<Notify>,
     /// Filesystem socket to unlink (dropping the listener does not).
     fs_socket_path: PathBuf,
     xauth_temp: Option<PathBuf>,
@@ -122,13 +105,12 @@ struct ProxyState {
 
 impl Drop for ProxyState {
     fn drop(&mut self) {
-        self.stop.ping();
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-        let _ = std::fs::remove_file(&self.fs_socket_path);
-        if let Some(p) = &self.xauth_temp {
-            let _ = std::fs::remove_file(p);
+        self.stop.notify_one();
+        let paths = std::iter::once(&self.fs_socket_path).chain(&self.xauth_temp);
+        for path in paths {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(target: "x11-proxy", "removing {}: {e}", path.display());
+            }
         }
     }
 }
@@ -192,12 +174,14 @@ pub fn publish_host_geometry(width: u16, height: u16) {
 
 /// Start the proxy and repoint `DISPLAY`/`XAUTHORITY` at it. Returns `false`
 /// (leaving the environment untouched) if it cannot bind or resolve the
-/// upstream server. Idempotent.
-pub fn start() -> bool {
+/// upstream server. Idempotent. The accept loop runs as a task on `rt`, the
+/// shared runtime.
+pub fn start(rt: &tokio::runtime::Handle) -> bool {
     // Repointing DISPLAY here must come *after* the app has created its Vulkan
     // instance on the real server; otherwise NVIDIA's ICD lazy global init
     // routes its internal XOpenDisplay through the proxy and races mpv's VO
-    // thread. `crate::paint::resolve_and_store` runs first in `prepare`.
+    // thread. `crate::paint::resolve_and_store` runs first in `prepare`, and
+    // it takes the device that instance belongs to.
     debug_assert!(
         crate::paint::is_resolved(),
         "paint tier must resolve before the proxy repoints DISPLAY",
@@ -233,14 +217,8 @@ pub fn start() -> bool {
         return false;
     };
 
-    let (stop, stop_source) = match calloop::ping::make_ping() {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!(target: "Main", "proxy stop ping failed: {e}");
-            let _ = std::fs::remove_file(&bound.fs_path);
-            return false;
-        }
-    };
+    let stop = Arc::new(Notify::new());
+    let stop_source = Arc::clone(&stop);
 
     let orig_xauth = std::env::var("XAUTHORITY").ok();
     let xauth_temp = provision_auth(parsed.display, bound.number).unwrap_or(None);
@@ -251,15 +229,7 @@ pub fn start() -> bool {
         fs_path,
         number,
     } = bound;
-    let accept_thread = thread::Builder::new()
-        .name("x11-proxy-accept".into())
-        .spawn(move || run_acceptor(abstract_l, fs_l, stop_source, upstream, roots))
-        .ok();
-    let Some(accept_thread) = accept_thread else {
-        tracing::error!(target: "Main", "proxy accept thread spawn failed");
-        let _ = std::fs::remove_file(&fs_path);
-        return false;
-    };
+    let acceptor = rt.spawn(run_acceptor(abstract_l, fs_l, stop_source, upstream, roots));
 
     let new_display = if parsed.screen == 0 {
         format!(":{number}")
@@ -273,7 +243,7 @@ pub fn start() -> bool {
 
     tracing::info!(target: "Main", "x11 proxy listening on {new_display}");
     *guard = Some(ProxyState {
-        accept_thread: Some(accept_thread),
+        acceptor: Some(acceptor),
         stop,
         fs_socket_path: fs_path,
         xauth_temp,
@@ -320,14 +290,26 @@ pub fn restore_real_display() {
     }
 }
 
-/// Stop accepting new connections and clean up the socket + temp auth files
-/// (via [`ProxyState`]'s `Drop`). Established relays drain on their own when mpv
-/// closes its connection.
-pub fn stop() {
-    // Take out of the lock first, then drop outside it so the thread join in
-    // `Drop` never runs while holding the state mutex.
+/// Stop accepting new connections, wait for the accept loop to end, and clean
+/// up the socket + temp auth files (via [`ProxyState`]'s `Drop`). Established
+/// relays drain on their own when mpv closes its connection.
+/// An error is the accept loop's panic.
+pub async fn stop() -> thread::Result<()> {
+    // Take out of the lock first, so the wait for the accept loop never runs
+    // while holding the state mutex.
     let taken = state().lock().take();
+    let Some(mut taken) = taken else {
+        return Ok(());
+    };
+    taken.stop.notify_one();
+    let acceptor = match taken.acceptor.take() {
+        Some(acceptor) => acceptor
+            .await
+            .or_else(|e| e.try_into_panic().map_or(Ok(()), Err)),
+        None => Ok(()),
+    };
     drop(taken);
+    acceptor
 }
 
 struct BoundListeners {
@@ -362,57 +344,81 @@ fn bind_listeners() -> Option<BoundListeners> {
     None
 }
 
-fn run_acceptor(
+/// The accept task: waits on both listeners and on the stop notification.
+/// Nothing in it blocks — each accepted connection is relayed on threads of
+/// its own — so it runs on the shared runtime.
+async fn run_acceptor(
     abstract_l: UnixListener,
     fs_l: UnixListener,
-    stop: calloop::ping::PingSource,
+    stop: Arc<Notify>,
     upstream: Vec<UpstreamAddr>,
     roots: Arc<[u32]>,
 ) {
-    let mut event_loop: EventLoop<'_, ()> = match EventLoop::try_new() {
-        Ok(el) => el,
+    let registered = register_listener(abstract_l).and_then(|a| Ok((a, register_listener(fs_l)?)));
+    let (abstract_l, fs_l) = match registered {
+        Ok(pair) => pair,
         Err(e) => {
-            tracing::error!(target: "x11-proxy", "acceptor event loop creation failed: {e}");
-            return;
-        }
-    };
-    let signal = event_loop.get_signal();
-    let handle = event_loop.handle();
-
-    for listener in [abstract_l, fs_l] {
-        let upstream = upstream.clone();
-        let roots = roots.clone();
-        let res = handle.insert_source(
-            Generic::new(listener, Interest::READ, Mode::Level),
-            move |_readiness, listener, ()| {
-                accept_one(listener, &upstream, &roots);
-                Ok(PostAction::Continue)
-            },
-        );
-        if let Err(e) = res {
             tracing::error!(target: "x11-proxy", "listener source registration failed: {e}");
             return;
         }
-    }
-
-    if let Err(e) = handle.insert_source(stop, move |(), (), ()| signal.stop()) {
-        tracing::error!(target: "x11-proxy", "stop source registration failed: {e}");
-        return;
-    }
-
-    if let Err(e) = event_loop.run(None, &mut (), |()| {}) {
-        tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+    };
+    tokio::select! {
+        () = stop.notified() => {}
+        e = accept_loop(&abstract_l, &upstream, &roots) => {
+            tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+        }
+        e = accept_loop(&fs_l, &upstream, &roots) => {
+            tracing::error!(target: "x11-proxy", "acceptor event loop exited: {e}");
+        }
     }
 }
 
-fn accept_one(listener: &UnixListener, upstream: &[UpstreamAddr], roots: &Arc<[u32]>) {
-    match listener.accept() {
+/// Registers a listener for read readiness with the calling runtime. The
+/// listener is made non-blocking so an `accept` with nothing queued reports
+/// `WouldBlock` instead of parking the loop; accepted streams stay blocking.
+fn register_listener(listener: UnixListener) -> io::Result<AsyncFd<UnixListener>> {
+    listener.set_nonblocking(true)?;
+    // SAFETY: the registration owns the listener, so its fd stays open, and
+    // the same one, until the registration drops.
+    unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }
+        .map_err(io::Error::from)
+}
+
+/// Accepts on one listener for as long as its readiness can be awaited;
+/// returns the error that ended it.
+async fn accept_loop(
+    listener: &AsyncFd<UnixListener>,
+    upstream: &[UpstreamAddr],
+    roots: &Arc<[u32]>,
+) -> io::Error {
+    loop {
+        let mut ready = match listener.readable().await {
+            Ok(ready) => ready,
+            Err(e) => return e,
+        };
+        // Readiness is cleared only when the accept queue is empty, so a
+        // backlog keeps the listener ready until it has been drained.
+        if let Ok(accepted) = ready.try_io(|l| l.get_ref().accept()) {
+            accept_one(accepted, upstream, roots);
+        }
+    }
+}
+
+fn accept_one(
+    accepted: io::Result<(UnixStream, SocketAddr)>,
+    upstream: &[UpstreamAddr],
+    roots: &Arc<[u32]>,
+) {
+    match accepted {
         Ok((stream, _)) => {
             let up = upstream.to_vec();
             let roots = roots.clone();
-            let _ = thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("x11-proxy-conn".into())
-                .spawn(move || handle_conn(stream, up, roots));
+                .spawn(move || handle_conn(stream, up, roots))
+            {
+                tracing::error!(target: "x11-proxy", "connection thread spawn: {e}");
+            }
         }
         Err(e) => tracing::debug!(target: "x11-proxy", "accept failed: {e}"),
     }

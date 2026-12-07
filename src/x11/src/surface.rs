@@ -19,8 +19,11 @@ use jfn_playback::shutdown::jfn_shutting_down;
 /// Reserve a surface id and its content actor, then ask the geometry thread to
 /// create the window at `initial`. Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
-pub fn alloc_surface(initial: Visibility) -> SurfaceId {
-    let actor = OverlayActor::new();
+pub fn alloc_surface(
+    initial: Visibility,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+) -> SurfaceId {
+    let actor = OverlayActor::new(gpu);
     let id = registry().lock().insert(SurfaceRecord {
         actor,
         external: false,
@@ -36,12 +39,14 @@ pub fn alloc_surface(initial: Visibility) -> SurfaceId {
 /// destroy the window. Order: (1) remove from the registry (invalidates the
 /// public id), (2) stop+join the actor (frees content resources), (3) enqueue
 /// structure teardown on the geometry owner.
-pub fn free_surface(id: SurfaceId) {
+/// An error is the content actor's panic.
+pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> {
     let record = registry().lock().remove(id);
-    if let Some(record) = record {
-        record.actor.shutdown();
-    }
+    let joined = record.map_or(Ok(()), |record| {
+        jfn_platform_abi::DetachError::joined("X11 overlay worker", record.actor.shutdown())
+    });
     let _ = enqueue(GeometryCommand::Destroy { id });
+    joined
 }
 
 /// Hand `frame` to this surface's content actor, or give it back when the
@@ -157,12 +162,12 @@ pub fn on_target_ready(id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
     ready();
 }
 
-/// Enqueue the map/unmap; the returned commit blocks until the geometry thread
-/// (the sole owner of map state) has applied it and its server round trip has
-/// returned.
+/// Enqueue the map/unmap; the returned commit is acknowledged once the
+/// geometry thread (the sole owner of map state) has applied it and its server
+/// round trip has returned.
 pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit {
     let ack = match enqueue(GeometryCommand::SetVisibility { id, visibility }) {
-        Some(ticket) => Ack::deferred(Box::new(move || wait_applied(ticket))),
+        Some(ticket) => Ack::deferred(wait_applied(ticket)),
         // No geometry thread to apply it: nothing will ever acknowledge.
         None => Ack::immediate(),
     };

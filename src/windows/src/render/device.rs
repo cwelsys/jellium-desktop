@@ -1,5 +1,7 @@
 //! The DirectComposition objects and the process's wgpu device.
 
+use std::sync::Arc;
+
 use jfn_gpu_paint::Surfaces;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectComposition::{
@@ -7,27 +9,25 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
-/// The DComp device, the HWND composition target, and the root visual every
-/// surface parents into.
+/// The DComp device, the HWND composition target, the root visual every surface
+/// parents into, and the process's wgpu device.
 ///
-/// Stays on the original tier-1 `DCompositionCreateDevice`: this app's
-/// target hardware (confirmed on an actual TV machine, not just an RDP test
-/// session) returns `E_NOINTERFACE` from `DCompositionCreateDevice3` itself
-/// — DirectComposition tier 3 is unsupported outright here, not merely
-/// unsupported per-visual, so `IDCompositionVisual3` (`SetVisible`) is never
-/// reachable. `Layer::set_visible` uses a tier-1-compatible technique
-/// instead (see its own comment).
+/// Uses the tier-1 `DCompositionCreateDevice`: the target hardware returns
+/// `E_NOINTERFACE` from `DCompositionCreateDevice3`, so
+/// `IDCompositionVisual3::SetVisible` is unreachable and `Layer::set_visible`
+/// clips instead.
 pub(crate) struct Devices {
     device: IDCompositionDevice,
-    // Keep-alive, never read: dropping the target unbinds the visual tree
-    // from the HWND. `Option` so `rebind` can drop the old target *before*
-    // attaching `root` to a new one — see `rebind`'s own comment.
+    // Keep-alive, never read: dropping the target unbinds the visual tree from
+    // the HWND. `Option` so `rebind` can drop the old target before attaching
+    // `root` to a new one.
     _target: Option<IDCompositionTarget>,
     root: IDCompositionVisual,
+    gpu: Arc<Surfaces>,
 }
 
 impl Devices {
-    pub(crate) fn create(hwnd: HWND) -> windows_core::Result<Devices> {
+    pub(crate) fn create(hwnd: HWND, gpu: Arc<Surfaces>) -> windows_core::Result<Devices> {
         unsafe {
             let device: IDCompositionDevice = DCompositionCreateDevice(None::<&IDXGIDevice>)?;
             let target = device.CreateTargetForHwnd(hwnd, false)?;
@@ -38,26 +38,21 @@ impl Devices {
                 device,
                 _target: Some(target),
                 root,
+                gpu,
             })
         }
     }
 
-    /// Rebinds the composition target to `hwnd` — mpv recreating its VO
-    /// window (e.g. going from idle to active playback) replaces the HWND
-    /// entirely, and the old target only composites onto the now-destroyed
-    /// one.
+    /// Rebinds the composition target to `hwnd`. When mpv recreates its VO
+    /// window (e.g. going from idle to active playback) the HWND is replaced,
+    /// and the old target composites only onto the destroyed window.
     ///
-    /// Confirmed on real hardware: a first version of this retried only
-    /// `CreateTargetForHwnd` and never logged a single retry before the
-    /// caller's failure log, meaning that call wasn't what failed —
-    /// `target.SetRoot(&self.root)` or `Commit()` was, almost certainly
-    /// because the *old* target (still alive in `self._target`, overwritten
-    /// only on success) still held `root` as its own root at that point.
-    /// DirectComposition can reject attaching a visual that's already
-    /// another target's root. Dropping the old target first, then retrying
-    /// the whole create+attach+commit sequence as one unit, covers both that
-    /// and the plain `CreateTargetForHwnd`-not-ready-yet race.
-    pub(crate) fn rebind(&mut self, hwnd: HWND) -> windows_core::Result<()> {
+    /// The old target is dropped first, then create, attach and commit are
+    /// retried as one unit. DirectComposition can reject attaching a visual
+    /// that is still another target's root, so `SetRoot` or `Commit` can fail
+    /// while the old target is alive. Retrying the whole sequence also covers
+    /// `CreateTargetForHwnd` not being ready yet.
+    pub(crate) async fn rebind(&mut self, hwnd: HWND) -> windows_core::Result<()> {
         self._target = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -77,7 +72,7 @@ impl Devices {
                 }
                 Err(e) if std::time::Instant::now() < deadline => {
                     tracing::warn!(target: "platform", "composition target rebind retrying after: {e:?}");
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -86,6 +81,12 @@ impl Devices {
 
     pub(crate) fn root(&self) -> &IDCompositionVisual {
         &self.root
+    }
+
+    /// The process's wgpu device. Chromium's GPU process is pinned to its
+    /// adapter on the command line, so no frame ever has to name it.
+    pub(crate) fn paint_device(&self) -> &Arc<Surfaces> {
+        &self.gpu
     }
 
     pub(crate) fn new_visual(&self) -> windows_core::Result<IDCompositionVisual> {
@@ -112,11 +113,4 @@ impl Devices {
             tracing::error!(target: "platform", "DirectComposition WaitForCommitCompletion failed: {e:?}");
         }
     }
-}
-
-/// The process's wgpu device, opened at boot on the adapter this app picked.
-/// Chromium's GPU process is pinned to the same adapter on the command line,
-/// so no frame ever has to name it.
-pub(crate) fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init(None)
 }

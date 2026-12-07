@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use raw_window_handle::{
@@ -57,7 +58,8 @@ impl SizePolicy {
 /// premultiply before handing pixels to the compositor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AlphaSource {
-    /// The surface composites premultiplied, which is what CEF delivers.
+    /// The surface composites premultiplied, which is what its producer
+    /// delivers.
     Premultiplied,
     /// The surface has no premultiplied composite mode (metal offers only
     /// `PostMultiplied` and `Opaque`) but its compositor still expects
@@ -108,7 +110,7 @@ impl PresentPolicy {
 /// `CAMetalLayer` — device, pixel format, colorspace, drawable size — and layer
 /// writes belong to the layer's owner thread, which is the main thread. A
 /// present that reconfigured inline would move that write to whatever thread
-/// CEF painted on.
+/// the producer painted on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConfigureSite {
     /// The painter reconfigures from the present path when the extent moves or
@@ -130,8 +132,8 @@ impl ConfigureSite {
     }
 }
 
-pub struct Surface<'a> {
-    ctx: &'a Surfaces,
+pub struct Surface {
+    ctx: Arc<Surfaces>,
     // 'static is a lie that wgpu accepts via `create_surface_unsafe`;
     // the caller guarantees the window outlives the painter (X11 owns
     // the xcb_window for the surface lifetime, Wayland likewise).
@@ -209,9 +211,9 @@ impl UploadTexture {
     }
 }
 
-impl<'a> Surface<'a> {
+impl Surface {
     pub(crate) fn new(
-        ctx: &'a Surfaces,
+        ctx: Arc<Surfaces>,
         target: WindowTarget,
         size: FrameSize,
     ) -> Result<Self, SurfaceLost> {
@@ -292,20 +294,17 @@ impl<'a> Surface<'a> {
         self.configured.replace(false)
     }
 
-    /// `metal::Surface::configure` clears `allowsNextDrawableTimeout`
-    /// unconditionally, and on macOS `nextDrawable` runs on the main thread —
-    /// the runloop, the CEF pump and input. Unbounded there wedges the app;
-    /// with the timeout back, a drawable that never arrives is a skipped
-    /// frame.
+    /// `metal::Surface::configure` clears `allowsNextDrawableTimeout`, so this
+    /// sets it again: `nextDrawable` runs on the main thread, where an
+    /// unbounded wait wedges the app.
     #[cfg(target_os = "macos")]
     fn after_configure(&self) {
         let Some(layer) = self.metal_layer.0 else {
             return;
         };
         let layer = layer.as_ptr().cast::<objc2::runtime::AnyObject>();
-        // SAFETY: `layer` is a live `CAMetalLayer` — its owner keeps it alive
-        // for the painter's lifetime — and this runs on the layer's owner
-        // thread (see [`MetalLayer`]).
+        // SAFETY: `layer` is a live `CAMetalLayer` that its owner keeps alive
+        // for the painter's lifetime, and this runs on the owner's thread.
         unsafe {
             let _: () = objc2::msg_send![layer, setAllowsNextDrawableTimeout: true];
         }
@@ -348,15 +347,9 @@ impl<'a> Surface<'a> {
         self.needs_configure = true;
     }
 
-    /// Latch this surface's frame kind, or reject a frame of the other one.
-    ///
-    /// A surface latches its kind from the first frame it presents and will not
-    /// take the other kind afterwards: `Copied` maintains a persistent upload
-    /// texture that a `Shared` frame would leave stale, and the next dirty-only
-    /// frame would then patch onto a base two frames old. CEF fixes the kind
-    /// per browser via `shared_texture_enabled`, so a mismatch means something
-    /// upstream is wrong, not that this surface is lost — the producer owes the
-    /// successor.
+    /// Latches this surface's frame kind from its first frame and rejects a
+    /// frame of the other kind: `Copied` keeps an upload texture that a
+    /// `Shared` frame would leave stale. A rejection does not lose the surface.
     fn latch(&mut self, mode: PaintMode) -> Result<(), PresentFailed> {
         match self.mode {
             Some(latched) if latched != mode => Err(PresentFailed::Kind),
@@ -479,7 +472,7 @@ impl<'a> Surface<'a> {
         // over it is reusable too; anything else must be rebound.
         let bind_group = match self.shared_bind.take() {
             Some(bind_group) if imported.reused => bind_group,
-            _ => bind_texture(self.ctx, "jfn_gpu_paint shared bg", &imported.texture),
+            _ => bind_texture(&self.ctx, "jfn_gpu_paint shared bg", &imported.texture),
         };
         let result = self.draw_and_present(&bind_group, imported.acquire, viewport, on_present);
         self.shared_bind = Some(bind_group);
@@ -513,7 +506,7 @@ impl<'a> Surface<'a> {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let bind_group = bind_texture(self.ctx, "jfn_gpu_paint bg", &tex);
+        let bind_group = bind_texture(&self.ctx, "jfn_gpu_paint bg", &tex);
         UploadTexture {
             tex,
             bind_group,
@@ -694,7 +687,8 @@ const fn configure_needed(resized: bool, detached: bool) -> bool {
 
 /// A physical size as texels, or `None` when it is not a positive extent.
 /// Sizes cross the ABI as `c_int` because that is what the window systems and
-/// CEF use; wgpu wants unsigned, and a non-positive one is never presentable.
+/// the producers use; wgpu wants unsigned, and a non-positive one is never
+/// presentable.
 pub(crate) fn texels(size: FrameSize) -> Option<(u32, u32)> {
     match (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?) {
         (0, _) | (_, 0) => None,

@@ -19,8 +19,8 @@ cursor-icon = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive"] }
 drm-fourcc = "2"
 iced_graphics.workspace = true
+jfn-gpu-paint = { path = "../gpu_paint" }
 jfn-input = { path = "../input" }
-jfn-mailbox = { path = "../mailbox" }
 jfn-mpv = { path = "../mpv" }
 jfn-paths = { path = "../paths" }
 jfn-platform-abi = { path = "../platform_abi" }
@@ -30,7 +30,7 @@ libloading = "0.9"
 nix.workspace = true
 thiserror.workspace = true
 tiny-skia = "0.12"
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
 xkbcommon = "0.9"
 zbus.workspace = true

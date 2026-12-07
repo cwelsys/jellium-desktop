@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use calloop::{EventLoop, LoopSignal};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::shape::{ConnectionExt as _, SK as ShapeSk, SO as ShapeSo};
@@ -17,11 +17,10 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use jfn_platform_abi::Visibility;
-use jfn_playback::shutdown::jfn_shutdown_initiate;
-use jfn_wake_event::{Drain, WakeEvent, WakeSource};
+use jfn_playback::shutdown::{jfn_shutdown_initiate, jfn_shutdown_subscribe};
 
-use crate::conn_source::X11Source;
-use crate::input::x11_shutdown_waker;
+use crate::conn_source::{X11Source, X11SourceError};
+use crate::input::shutdown_fanned_out;
 use crate::overlay_fsm::{self, Effect, Geom, OverlayState};
 use crate::registry::{
     GeometryCommand, StructureSurface, SurfaceId, drain_commands, publish_applied, registry,
@@ -31,18 +30,18 @@ use crate::x11_state::{HostServices, PaintServices, PublishedParent};
 
 pub struct Handle {
     join: Option<std::thread::JoinHandle<()>>,
+    /// Stops the geometry loop. A stored permit covers a loop that has not
+    /// reached its wait yet.
+    stop: Arc<Notify>,
 }
 
 impl Handle {
-    pub fn join(&mut self) {
-        if let Some(ev) = x11_shutdown_waker() {
-            ev.signal();
-        }
-        if let Some(j) = self.join.take()
-            && let Err(e) = j.join()
-        {
-            eprintln!("[x11] geometry thread panicked: {e:?}");
-        }
+    /// An error is the geometry thread's panic.
+    pub fn join(&mut self) -> std::thread::Result<()> {
+        self.stop.notify_one();
+        self.join
+            .take()
+            .map_or(Ok(()), std::thread::JoinHandle::join)
     }
 }
 
@@ -58,17 +57,11 @@ pub fn drop_toplevel_connection() {
     *CONN_HOLD.lock() = None;
 }
 
-/// The geometry thread's wake source for command-queue drains and re-mirrors.
-fn x11_geometry_resync_waker() -> Option<&'static WakeEvent> {
-    use std::sync::OnceLock;
-    static EV: OnceLock<Option<&'static WakeEvent>> = OnceLock::new();
-    *EV.get_or_init(|| Some(Box::leak(Box::new(WakeEvent::new()?))))
-}
+/// Wakes the geometry thread. Pending requests collapse into one.
+static RESYNC: Notify = Notify::const_new();
 
 pub fn request_resync() {
-    if let Some(ev) = x11_geometry_resync_waker() {
-        ev.signal();
-    }
+    RESYNC.notify_one();
 }
 
 /// App-side fullscreen setter: mirror the requested state onto the WM-managed
@@ -141,9 +134,11 @@ pub fn start(
 ) {
     *CONN_HOLD.lock() = Some(conn.clone());
     crate::registry::install_command_channel();
+    let stop = Arc::new(Notify::new());
+    let loop_stop = stop.clone();
     let join = match std::thread::Builder::new()
         .name("jfn-x11-geometry".into())
-        .spawn(move || geometry_thread_body(conn, parent, video_host, root, boot))
+        .spawn(move || geometry_thread_body(conn, parent, video_host, root, boot, &loop_stop))
     {
         Ok(j) => j,
         Err(e) => {
@@ -151,15 +146,18 @@ pub fn start(
             return;
         }
     };
-    *G.lock() = Some(Handle { join: Some(join) });
+    *G.lock() = Some(Handle {
+        join: Some(join),
+        stop,
+    });
 }
 
-pub fn cleanup() {
+/// An error is the geometry thread's panic.
+pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
-    if let Some(h) = g.as_mut() {
-        h.join();
-    }
+    let joined = g.as_mut().map_or(Ok(()), Handle::join);
     *g = None;
+    joined
 }
 
 // ===================================================================
@@ -820,7 +818,6 @@ struct GeoLoop {
     phase: Phase,
     /// Highest command ticket drained but not yet applied + round-tripped.
     fence_mark: u64,
-    signal: LoopSignal,
 }
 
 impl GeoLoop {
@@ -829,7 +826,6 @@ impl GeoLoop {
         parent: Window,
         video_host: Window,
         root: Window,
-        signal: LoopSignal,
         boot: PublishedParent,
     ) -> GeoLoop {
         let watch_mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
@@ -841,7 +837,9 @@ impl GeoLoop {
         }
         watch_window(&conn, root, EventMask::PROPERTY_CHANGE);
         watch_compositor(&conn, root);
-        let _ = conn.flush();
+        if let Err(e) = conn.flush() {
+            tracing::error!(target: "Platform", "geometry: flush: {e}");
+        }
 
         let work = GeoWork::new(boot.scale, &boot);
 
@@ -856,7 +854,6 @@ impl GeoLoop {
             parent_mapped: true,
             phase: Phase::Running(Pending::Restack),
             fence_mark: 0,
-            signal,
         }
     }
 
@@ -907,10 +904,14 @@ impl GeoLoop {
     }
 
     fn shutdown(&mut self) {
-        let _ = self.conn.unmap_window(self.parent);
-        let _ = self.conn.flush();
+        if let Err(e) = self.conn.unmap_window(self.parent) {
+            tracing::error!(target: "Platform", "geometry: unmap on shutdown: {e}");
+        }
+        if let Err(e) = self.conn.flush() {
+            tracing::error!(target: "Platform", "geometry: flush on shutdown: {e}");
+        }
+        // The loop ends once it sees this phase.
         self.phase = Phase::Stopping;
-        self.signal.stop();
         // Nothing will apply another command; strand no waiter.
         publish_applied(u64::MAX);
     }
@@ -1043,57 +1044,69 @@ fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
     }
 }
 
+async fn drain_ready(source: &mut X11Source, state: &mut GeoLoop) -> Result<(), X11SourceError> {
+    loop {
+        tokio::select! {
+            biased;
+            ev = source.next() => state.on_event(ev?),
+            () = std::future::ready(()) => return Ok(()),
+        }
+    }
+}
+
 fn geometry_thread_body(
     conn: Arc<RustConnection>,
     parent: Window,
     video_host: Window,
     root: Window,
     boot: PublishedParent,
+    stop: &Notify,
 ) {
-    let mut event_loop: EventLoop<'_, GeoLoop> = match EventLoop::try_new() {
-        Ok(el) => el,
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(rt) => rt,
         Err(e) => {
             eprintln!("[x11] failed to create geometry event loop: {e}");
             return;
         }
     };
-    let signal = event_loop.get_signal();
-    let mut state = GeoLoop::new(conn.clone(), parent, video_host, root, signal, boot);
-    let handle = event_loop.handle();
+    runtime.block_on(async {
+        let mut shutdown = jfn_shutdown_subscribe();
+        let mut state = GeoLoop::new(conn.clone(), parent, video_host, root, boot);
+        let mut source = match X11Source::new(conn) {
+            Ok(source) => source,
+            Err(e) => {
+                eprintln!("[x11] failed to register x11 event source: {e}");
+                return;
+            }
+        };
 
-    if let Err(e) = handle.insert_source(X11Source::new(conn), |ev, (), state: &mut GeoLoop| {
-        state.on_event(ev);
-    }) {
-        eprintln!("[x11] failed to register x11 event source: {e}");
-        return;
-    }
-
-    if let Some(ev) = x11_shutdown_waker() {
-        // `Drain::Never`: `input.rs` waits on the same eventfd, and
-        // level-triggered-undrained is what lets both threads see one signal.
-        let res = handle.insert_source(
-            WakeSource::new(ev.fd(), Drain::Never),
-            |(), (), state: &mut GeoLoop| state.shutdown(),
-        );
-        if let Err(e) = res {
-            eprintln!("[x11] failed to register shutdown source: {e}");
-            return;
+        state.settle();
+        loop {
+            tokio::select! {
+                ev = source.next() => {
+                    let drained = match ev {
+                        Ok(ev) => {
+                            state.on_event(ev);
+                            drain_ready(&mut source, &mut state).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = drained {
+                        eprintln!("[x11] geometry event loop exited: {e}");
+                        break;
+                    }
+                }
+                () = shutdown_fanned_out(&mut shutdown) => state.shutdown(),
+                () = stop.notified() => state.shutdown(),
+                () = RESYNC.notified() => state.on_resync(),
+            }
+            if matches!(state.phase, Phase::Stopping) {
+                break;
+            }
+            state.settle();
         }
-    }
-
-    if let Some(ev) = x11_geometry_resync_waker() {
-        let res = handle.insert_source(
-            WakeSource::new(ev.fd(), Drain::BeforeCallback),
-            |(), (), state: &mut GeoLoop| state.on_resync(),
-        );
-        if let Err(e) = res {
-            eprintln!("[x11] failed to register resync source: {e}");
-            return;
-        }
-    }
-
-    state.settle();
-    if let Err(e) = event_loop.run(None, &mut state, GeoLoop::settle) {
-        eprintln!("[x11] geometry event loop exited: {e}");
-    }
+    });
 }

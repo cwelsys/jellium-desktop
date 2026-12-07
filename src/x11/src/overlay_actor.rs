@@ -1,9 +1,10 @@
 //! One content actor per overlay surface: the sole owner of pixel upload.
 //!
-//! One thread + mailbox (mirroring `jfn_wayland::layer_actor`). It holds a
-//! [`ContentSurface`] and so CANNOT configure geometry — the geometry thread is
-//! the sole structure writer. Degradation (GPU present failure → SHM) happens
-//! INSIDE the actor; there is no CEF-thread fallback.
+//! One thread whose body is an async loop on a private current-thread tokio
+//! runtime.
+//! It holds a [`ContentSurface`] and so CANNOT configure geometry — the
+//! geometry thread is the sole structure writer. Degradation (GPU present
+//! failure → SHM) happens INSIDE the actor; there is no CEF-thread fallback.
 //!
 //! The content surface is attached after the geometry thread creates the
 //! window ([`OverlayActor::attach_content`]); a frame that arrives before then
@@ -16,8 +17,9 @@ use std::time::Instant;
 use jfn_gpu_paint::{
     FrameSize as PhysicalSize, Pixels, PresentFailed, SharedTexture, WindowTarget,
 };
-use jfn_mailbox::Mailbox;
 use jfn_platform_abi::{FrameRetry, FrameSource, JfnRect};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use x11rb::connection::Connection;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto;
@@ -51,32 +53,86 @@ struct OverlayState {
     shutdown: bool,
 }
 
+/// The actor's single coalescing slot: producers mutate the state in place
+/// and wake the worker, which is the only waiter.
+struct Shared {
+    state: Mutex<OverlayState>,
+    /// `notify_one` keeps a permit when the worker is not waiting, so a wake
+    /// that lands between its predicate check and its wait is not lost.
+    wake: Notify,
+}
+
+impl Shared {
+    /// Run `f` under the lock, then wake the worker.
+    fn update(&self, f: impl FnOnce(&mut OverlayState)) {
+        f(&mut self.state.lock());
+        self.wake.notify_one();
+    }
+
+    /// Wait until `ready` holds of the state, then run `take` under the same
+    /// lock without releasing it in between.
+    async fn wait<R>(
+        &self,
+        ready: impl Fn(&OverlayState) -> bool,
+        take: impl FnOnce(&mut OverlayState) -> R,
+    ) -> R {
+        loop {
+            // Created before the predicate is asked, and a wake with no waiter
+            // leaves a permit: an update can land at any point of this loop.
+            let woken = self.wake.notified();
+            {
+                let mut state = self.state.lock();
+                if ready(&state) {
+                    return take(&mut state);
+                }
+            }
+            woken.await;
+        }
+    }
+}
+
 /// X11 content presenter for one overlay. See the module docs.
 pub(crate) struct OverlayActor {
-    mailbox: Mailbox<OverlayState>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl OverlayActor {
-    pub(crate) fn new() -> Self {
-        let mailbox = Mailbox::new(OverlayState {
-            pending: None,
-            source: None,
-            content: None,
-            target_size: (1, 1),
-            shutdown: false,
+    /// `gpu` is the process's GPU device; the worker builds this overlay's
+    /// painter on it.
+    pub(crate) fn new(gpu: Arc<jfn_gpu_paint::Surfaces>) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(OverlayState {
+                pending: None,
+                source: None,
+                content: None,
+                target_size: (1, 1),
+                shutdown: false,
+            }),
+            wake: Notify::new(),
         });
-        let worker_mailbox = mailbox.clone();
+        let worker_shared = Arc::clone(&shared);
+        // The runtime is built and dropped on the worker, so no caller's context
+        // ever drops it.
         let thread = thread::Builder::new()
             .name("jfn-x11-overlay".into())
-            .spawn(move || run_worker(worker_mailbox))
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(run_worker(&worker_shared, &gpu)),
+                    Err(e) => tracing::error!("x11 overlay: worker runtime: {e}"),
+                }
+            })
+            .inspect_err(|e| tracing::error!("x11 overlay: worker thread spawn: {e}"))
             .ok();
-        Self { mailbox, thread }
+        Self { shared, thread }
     }
 
     /// Hand the freshly-created window's content capability to the actor.
     pub(crate) fn attach_content(&self, content: ContentSurface) {
-        self.mailbox.update(|s| s.content = Some(content));
+        self.shared.update(|s| s.content = Some(content));
     }
 
     /// Desired swapchain target extent, set by the geometry thread in lockstep
@@ -85,8 +141,7 @@ impl OverlayActor {
         if w <= 0 || h <= 0 {
             return;
         }
-        self.mailbox
-            .update(|s| s.target_size = (w as u32, h as u32));
+        self.shared.update(|s| s.target_size = (w as u32, h as u32));
     }
 
     /// `pixels` must cover `width * height` BGRA (the caller checked it).
@@ -103,7 +158,7 @@ impl OverlayActor {
         let Some(pixels) = pixels.get(..len) else {
             return;
         };
-        self.mailbox.update(|s| {
+        self.shared.update(|s| {
             s.pending = Some(PendingFrame::Pixels {
                 pixels: pixels.to_vec(),
                 dirty: dirty.to_vec(),
@@ -116,23 +171,30 @@ impl OverlayActor {
     }
 
     pub(crate) fn present_shared(&self, frame: SharedTexture, source: Arc<dyn FrameSource>) {
-        self.mailbox.update(|s| {
+        self.shared.update(|s| {
             s.pending = Some(PendingFrame::Shared(Box::new(frame)));
             s.source = Some(source);
         });
     }
 
     /// Deterministic teardown: signal shutdown and join the worker, which frees
-    /// the content GC + SHM segments + GPU resources on its own thread.
-    pub(crate) fn shutdown(mut self) {
+    /// the content GC + SHM segments + GPU resources on its own thread. An
+    /// error is the worker's panic.
+    pub(crate) fn shutdown(mut self) -> thread::Result<()> {
         self.signal_shutdown();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(thread) = self.thread.take()
+            && let Err(e) = thread.join()
+        {
+            tracing::error!("x11 overlay: worker thread panicked: {e:?}");
         }
     }
 
     fn signal_shutdown(&self) {
-        self.mailbox.update(|s| {
+        self.shared.update(|s| {
             s.shutdown = true;
             s.pending = None;
         });
@@ -143,9 +205,7 @@ impl Drop for OverlayActor {
     fn drop(&mut self) {
         // Safety net for a dropped-without-shutdown actor.
         self.signal_shutdown();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.join_worker();
     }
 }
 
@@ -160,16 +220,8 @@ struct ShmState {
 }
 
 enum Backend {
-    Gpu(Option<Box<jfn_gpu_paint::Surface<'static>>>),
+    Gpu(Option<Box<jfn_gpu_paint::Surface>>),
     Shm(ShmState),
-}
-
-fn initial_backend() -> Backend {
-    if crate::paint::gpu().is_some() {
-        Backend::Gpu(None)
-    } else {
-        Backend::Shm(ShmState::default())
-    }
 }
 
 /// What one iteration did with the frame it took.
@@ -183,8 +235,9 @@ enum Outcome {
     Degraded(PendingFrame),
 }
 
-fn run_worker(mailbox: Mailbox<OverlayState>) {
-    let mut backend = initial_backend();
+async fn run_worker(shared: &Shared, gpu: &Arc<jfn_gpu_paint::Surfaces>) {
+    // Every overlay starts on the GPU path; only a lost surface degrades it.
+    let mut backend = Backend::Gpu(None);
     let content_conn = crate::x11_state::x11rb_conn();
     let mut retry = FrameRetry::default();
 
@@ -203,21 +256,26 @@ fn run_worker(mailbox: Mailbox<OverlayState>) {
                 s.shutdown,
             )
         };
-        let taken = match retry.due() {
-            Some(at) => mailbox.wait_until(at, ready, take),
-            None => Some(mailbox.wait(ready, take)),
+        // The deadline is decisive only once the wait has been polled again:
+        // `timeout_at` polls the wait before the timer, so a wake and the
+        // deadline landing together still take the state.
+        let due = retry.due();
+        let taken = match due {
+            Some(at) => tokio::time::timeout_at(at.into(), shared.wait(ready, take))
+                .await
+                .ok(),
+            None => Some(shared.wait(ready, take).await),
         };
         // Nothing arrived before the held frame came due: present it against
-        // the window the mailbox still names.
+        // the window the state still names.
         let (frame, content_window, content_gc, target_size, shutdown) =
             taken.unwrap_or_else(|| {
-                mailbox.peek(|s| {
-                    let (win, gc) = s
-                        .content
-                        .as_ref()
-                        .map_or((None, None), |c| (Some(c.window()), Some(c.gc())));
-                    (None, win, gc, s.target_size, s.shutdown)
-                })
+                let s = shared.state.lock();
+                let (win, gc) = s
+                    .content
+                    .as_ref()
+                    .map_or((None, None), |c| (Some(c.window()), Some(c.gc())));
+                (None, win, gc, s.target_size, s.shutdown)
             });
 
         if shutdown {
@@ -238,6 +296,7 @@ fn run_worker(mailbox: Mailbox<OverlayState>) {
 
         match present_frame(
             &mut backend,
+            gpu,
             content_conn.as_deref(),
             window,
             gc,
@@ -256,11 +315,12 @@ fn run_worker(mailbox: Mailbox<OverlayState>) {
         }
     }
 
-    teardown(backend, content_conn.as_deref(), &mailbox);
+    teardown(backend, content_conn.as_deref(), shared);
 }
 
 fn present_frame(
     backend: &mut Backend,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     content_conn: Option<&RustConnection>,
     window: xproto::Window,
     gc: xproto::Gcontext,
@@ -269,7 +329,7 @@ fn present_frame(
 ) -> Outcome {
     match backend {
         Backend::Gpu(painter) => {
-            let outcome = present_gpu(painter, window, target_size, &frame);
+            let outcome = present_gpu(painter, gpu, window, target_size, &frame);
             match outcome {
                 Gpu::Committed => Outcome::Committed,
                 Gpu::Deferred(at) => Outcome::Deferred(frame, at),
@@ -312,16 +372,16 @@ fn owed_again() -> Gpu {
 /// degrade to SHM. A shared frame never does — dmabuf has no CPU fallback, so
 /// degrading would strand the surface with no output at all.
 fn present_gpu(
-    painter: &mut Option<Box<jfn_gpu_paint::Surface<'static>>>,
+    painter: &mut Option<Box<jfn_gpu_paint::Surface>>,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     window: xproto::Window,
     target_size: (u32, u32),
     frame: &PendingFrame,
 ) -> Gpu {
     if painter.is_none() {
-        let (Some(conn_ptr), Some(paint), Some(gpu)) = (
+        let (Some(conn_ptr), Some(paint)) = (
             crate::x11_state::raw_xcb_connection(),
             crate::x11_state::paint(),
-            crate::paint::gpu(),
         ) else {
             return owed_again();
         };
@@ -470,11 +530,7 @@ fn present_shm(
     let _ = conn.flush();
 }
 
-fn teardown(
-    backend: Backend,
-    content_conn: Option<&RustConnection>,
-    mailbox: &Mailbox<OverlayState>,
-) {
+fn teardown(backend: Backend, content_conn: Option<&RustConnection>, shared: &Shared) {
     match backend {
         Backend::Gpu(Some(painter)) => drop(painter),
         Backend::Gpu(None) => {}
@@ -486,11 +542,11 @@ fn teardown(
     }
     // Free the content GC on the content connection.
     if let Some(conn) = content_conn {
-        mailbox.peek(|s| {
-            if let Some(content) = s.content.as_ref() {
-                content.free_gc(conn);
-            }
-        });
-        let _ = conn.flush();
+        if let Some(content) = shared.state.lock().content.as_ref() {
+            content.free_gc(conn);
+        }
+        if let Err(e) = conn.flush() {
+            tracing::warn!("x11 overlay: teardown flush: {e}");
+        }
     }
 }

@@ -1,14 +1,18 @@
-//! Coordinator: owns the single mutable state machine, worker thread, and
-//! sink fanout. Producers post inputs from any thread; the worker drains
-//! a finite batch of queued inputs, runs transitions, publishes the canonical
-//! snapshot, and invokes a stable set of sink callbacks without holding locks.
+//! Coordinator: owns the state machine, the worker task and the fanout.
+//!
+//! Producers post inputs from any thread. The worker, a task on the shared
+//! runtime, runs the transitions, publishes the snapshot on a watch and hands
+//! each batch to the delivery thread. The delivery thread sends the batch to
+//! each subscriber's queue and makes the built-in deliveries. Those are
+//! synchronous calls into mpv, the platform and CEF, so they have a thread of
+//! their own.
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-use crate::ffi::{ActionSink, EventSink};
 use crate::state_machine::PlaybackStateMachine;
 use crate::types::*;
 
@@ -45,24 +49,31 @@ pub enum Input {
 }
 
 struct Shared {
-    /// Producer end, cleared by `stop` so the worker's `recv` disconnects
-    /// even while handles remain alive.
-    tx: Mutex<Option<Sender<Input>>>,
-    snapshot: Mutex<PlaybackSnapshot>,
+    /// Producer end, cleared by `stop` so the worker's `recv` ends even
+    /// while handles remain alive.
+    tx: Mutex<Option<UnboundedSender<Input>>>,
+    /// The canonical snapshot; only the latest matters.
+    snapshot: watch::Sender<PlaybackSnapshot>,
     sinks: Mutex<Sinks>,
 }
 
-type SharedEventSink = Arc<dyn Fn(&PlaybackEvent) + Send + Sync>;
-type SharedActionSink = Arc<dyn Fn(&PlaybackAction) + Send + Sync>;
+type BuiltinEventSink = Arc<dyn Fn(&PlaybackEvent) + Send + Sync>;
+type BuiltinActionSink = Arc<dyn Fn(&PlaybackAction) + Send + Sync>;
+
+/// What one worker pass produced, on its way to the delivery thread.
+type Batch = (Vec<PlaybackEvent>, Vec<PlaybackAction>);
 
 /// All registrations share one boundary: changes during dispatch take effect
-/// on the next batch. Shared ownership lets callbacks run without this lock.
-#[derive(Clone, Default)]
+/// on the next batch. Shared ownership lets the built-in deliveries run
+/// without this lock.
+#[derive(Default)]
 struct Sinks {
-    events: Vec<SharedEventSink>,
-    actions: Vec<SharedActionSink>,
-    builtin_events: Vec<SharedEventSink>,
-    builtin_actions: Vec<SharedActionSink>,
+    /// One queue per external subscriber; a sender whose receiver is gone is
+    /// pruned at the next dispatch.
+    events: Vec<UnboundedSender<PlaybackEvent>>,
+    actions: Vec<UnboundedSender<PlaybackAction>>,
+    builtin_events: Vec<BuiltinEventSink>,
+    builtin_actions: Vec<BuiltinActionSink>,
 }
 
 pub struct PlaybackCoordinator {
@@ -70,8 +81,9 @@ pub struct PlaybackCoordinator {
     shared: Arc<Shared>,
     /// Handed to the worker by `start`; `None` afterwards, which makes a
     /// second `start` a no-op.
-    rx: Option<Receiver<Input>>,
-    join: Option<JoinHandle<()>>,
+    rx: Option<UnboundedReceiver<Input>>,
+    /// The worker task and the delivery thread; `stop` waits on both.
+    worker: Option<(JoinHandle<()>, std::thread::JoinHandle<()>)>,
 }
 
 #[derive(Clone)]
@@ -85,42 +97,60 @@ impl CoordinatorHandle {
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
-        self.0.snapshot.lock().clone()
+        self.0.snapshot.borrow().clone()
     }
 }
 
 impl PlaybackCoordinator {
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = unbounded();
+        let (tx, rx) = unbounded_channel();
         Self {
             window_subscription: None,
             shared: Arc::new(Shared {
                 tx: Mutex::new(Some(tx)),
-                snapshot: Mutex::new(PlaybackSnapshot::fresh()),
+                snapshot: watch::Sender::new(PlaybackSnapshot::fresh()),
                 sinks: Mutex::new(Sinks::default()),
             }),
             rx: Some(rx),
-            join: None,
+            worker: None,
         }
     }
 
-    pub fn start(&mut self) {
+    /// Spawns the worker task on `rt`, and the delivery thread.
+    pub fn start(&mut self, rt: &tokio::runtime::Handle) {
         let Some(rx) = self.rx.take() else {
             return;
         };
+        let (batches, delivery) = unbounded_channel();
+        let delivered = Arc::clone(&self.shared);
+        let delivery = std::thread::spawn(move || deliver_batches(delivery, &delivered));
         let shared = Arc::clone(&self.shared);
-        self.join = Some(thread::spawn(move || worker(rx, shared)));
+        self.worker = Some((rt.spawn(worker(rx, shared, batches)), delivery));
     }
 
-    pub fn stop(&mut self) {
+    /// Close the input queue and wait until the worker has drained it and
+    /// every batch it produced has been delivered. An error is the panic of
+    /// the worker or of the delivery thread.
+    pub async fn stop(&mut self) -> std::thread::Result<()> {
+        self.close();
+        let Some((worker, delivery)) = self.worker.take() else {
+            return Ok(());
+        };
+        let worker = worker
+            .await
+            .or_else(|e| e.try_into_panic().map_or(Ok(()), Err));
+        // The worker held the only batch sender, so the delivery thread ends
+        // once it has delivered what was queued.
+        let delivery = delivery.join();
+        worker.and(delivery)
+    }
+
+    /// Close the input queue: the worker drains what was accepted and ends,
+    /// and the delivery thread ends after it.
+    fn close(&mut self) {
         drop(self.window_subscription.take());
         drop(self.shared.tx.lock().take());
-        if let Some(h) = self.join.take()
-            && let Err(e) = h.join()
-        {
-            eprintln!("[playback] coordinator worker panicked: {e:?}");
-        }
     }
 
     pub fn handle(&self) -> CoordinatorHandle {
@@ -135,28 +165,38 @@ impl PlaybackCoordinator {
         self.handle().snapshot()
     }
 
-    pub fn add_event_sink(&self, sink: EventSink) {
-        self.shared.sinks.lock().events.push(Arc::from(sink));
+    /// A queue that receives every event dispatched from now on, each exactly
+    /// once and in order.
+    pub fn subscribe_events(&self) -> UnboundedReceiver<PlaybackEvent> {
+        let (tx, rx) = unbounded_channel();
+        self.shared.sinks.lock().events.push(tx);
+        rx
     }
 
-    pub fn add_action_sink(&self, sink: ActionSink) {
-        self.shared.sinks.lock().actions.push(Arc::from(sink));
+    /// A queue that receives every action dispatched from now on, each exactly
+    /// once and in order.
+    pub fn subscribe_actions(&self) -> UnboundedReceiver<PlaybackAction> {
+        let (tx, rx) = unbounded_channel();
+        self.shared.sinks.lock().actions.push(tx);
+        rx
     }
 
-    pub fn add_builtin_event_sink(&self, sink: EventSink) {
-        self.shared
-            .sinks
-            .lock()
-            .builtin_events
-            .push(Arc::from(sink));
+    pub(crate) fn add_builtin_event_sink(
+        &self,
+        sink: impl Fn(&PlaybackEvent) + Send + Sync + 'static,
+    ) {
+        self.shared.sinks.lock().builtin_events.push(Arc::new(sink));
     }
 
-    pub fn add_builtin_action_sink(&self, sink: ActionSink) {
+    pub(crate) fn add_builtin_action_sink(
+        &self,
+        sink: impl Fn(&PlaybackAction) + Send + Sync + 'static,
+    ) {
         self.shared
             .sinks
             .lock()
             .builtin_actions
-            .push(Arc::from(sink));
+            .push(Arc::new(sink));
     }
 }
 
@@ -166,18 +206,24 @@ impl Default for PlaybackCoordinator {
     }
 }
 
+/// A drop cannot wait: it closes the queue, and the worker and the delivery
+/// thread end on their own. [`PlaybackCoordinator::stop`] is the awaited form.
 impl Drop for PlaybackCoordinator {
     fn drop(&mut self) {
-        self.stop();
+        self.close();
     }
 }
 
-fn worker(rx: Receiver<Input>, shared: Arc<Shared>) {
+async fn worker(
+    mut rx: UnboundedReceiver<Input>,
+    shared: Arc<Shared>,
+    batches: UnboundedSender<Batch>,
+) {
     let mut sm = PlaybackStateMachine::new();
-    while let Ok(first) = rx.recv() {
+    while let Some(first) = rx.recv().await {
         let mut events: Vec<PlaybackEvent> = Vec::new();
         let mut actions: Vec<PlaybackAction> = Vec::new();
-        for input in pending_batch(&rx, first) {
+        for input in pending_batch(&mut rx, first) {
             apply(&mut sm, input, &mut events);
             actions.extend(sm.consume_actions());
         }
@@ -186,41 +232,63 @@ fn worker(rx: Receiver<Input>, shared: Arc<Shared>) {
         for e in &mut events {
             e.snapshot = snap.clone();
         }
-        {
-            let mut s = shared.snapshot.lock();
-            *s = snap;
-        }
+        shared.snapshot.send_replace(snap);
 
-        dispatch(&shared, &events, &actions);
+        // The delivery thread outlives this task; a failed send means it
+        // panicked, which `stop` reports.
+        let _ = batches.send((events, actions));
+    }
+}
+
+/// Entry of the delivery thread: its body is one async loop on a private
+/// runtime, whose only wait is the worker's batches.
+fn deliver_batches(batches: UnboundedReceiver<Batch>, shared: &Shared) {
+    match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt.block_on(deliver(batches, shared)),
+        Err(e) => eprintln!("[playback] failed to build coordinator delivery runtime: {e}"),
+    }
+}
+
+/// One dispatch per worker pass, in order.
+async fn deliver(mut batches: UnboundedReceiver<Batch>, shared: &Shared) {
+    while let Some((events, actions)) = batches.recv().await {
+        dispatch(shared, &events, &actions);
     }
 }
 
 /// Capture the queued count once so producers cannot extend this batch
 /// indefinitely and starve snapshot publication and sink delivery.
-fn pending_batch(rx: &Receiver<Input>, first: Input) -> impl Iterator<Item = Input> + '_ {
-    std::iter::once(first).chain(rx.try_iter().take(rx.len()))
+fn pending_batch(
+    rx: &mut UnboundedReceiver<Input>,
+    first: Input,
+) -> impl Iterator<Item = Input> + '_ {
+    let queued = rx.len();
+    std::iter::once(first).chain((0..queued).map_while(move |_| rx.try_recv().ok()))
+}
+
+/// Send the batch to every subscriber, in subscription order, and drop the
+/// subscribers whose receiver is gone.
+fn publish<T: Clone>(subscribers: &mut Vec<UnboundedSender<T>>, batch: &[T]) {
+    subscribers
+        .retain(|tx| !tx.is_closed() && batch.iter().all(|item| tx.send(item.clone()).is_ok()));
 }
 
 fn dispatch(shared: &Shared, events: &[PlaybackEvent], actions: &[PlaybackAction]) {
-    let sinks = shared.sinks.lock().clone();
-    // Preserve registration order and external-before-builtin delivery.
-    // Callbacks must not block; sinks own their own queue + consumer thread.
-    for sink in &sinks.events {
+    // Preserve subscription order and external-before-builtin delivery. An
+    // unbounded send never waits, so publishing under the registry lock is
+    // safe; the built-in deliveries run after it is released.
+    let (builtin_events, builtin_actions) = {
+        let mut sinks = shared.sinks.lock();
+        publish(&mut sinks.events, events);
+        publish(&mut sinks.actions, actions);
+        (sinks.builtin_events.clone(), sinks.builtin_actions.clone())
+    };
+    for sink in &builtin_events {
         for event in events {
             sink(event);
         }
     }
-    for sink in &sinks.actions {
-        for action in actions {
-            sink(action);
-        }
-    }
-    for sink in &sinks.builtin_events {
-        for event in events {
-            sink(event);
-        }
-    }
-    for sink in &sinks.builtin_actions {
+    for sink in &builtin_actions {
         for action in actions {
             sink(action);
         }
@@ -285,15 +353,20 @@ fn apply(sm: &mut PlaybackStateMachine, input: Input, out: &mut Vec<PlaybackEven
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .build()
+            .expect("test runtime")
+    }
 
     #[test]
     fn batch_leaves_new_arrivals_for_the_next_dispatch() {
-        let (tx, rx) = unbounded();
+        let (tx, mut rx) = unbounded_channel();
         tx.send(Input::Position(1)).expect("receiver alive");
-        let first = rx.recv().expect("first input");
+        let first = rx.try_recv().expect("first input");
         tx.send(Input::Position(2)).expect("receiver alive");
-        let batch = pending_batch(&rx, first);
+        let batch = pending_batch(&mut rx, first);
         tx.send(Input::Position(3)).expect("receiver alive");
 
         let positions: Vec<_> = batch
@@ -313,27 +386,35 @@ mod tests {
         let weak = Arc::downgrade(&coord);
         let registered = std::sync::atomic::AtomicBool::new(false);
         let recorded = Arc::clone(&calls);
-        coord.add_event_sink(Box::new(move |_| {
-            recorded.lock().push("event");
+        let external = Mutex::new((coord.subscribe_events(), coord.subscribe_actions()));
+        coord.add_builtin_event_sink(move |_| {
+            // External subscribers already hold this batch when the first
+            // built-in delivery runs.
+            {
+                let mut external = external.lock();
+                if external.0.try_recv().is_ok() {
+                    recorded.lock().push("event");
+                }
+                if external.1.try_recv().is_ok() {
+                    recorded.lock().push("action");
+                }
+            }
+            recorded.lock().push("builtin event");
             let coord = weak.upgrade().expect("coordinator alive");
             // Fail instead of deadlocking if dispatch retains the registry lock.
             assert!(coord.shared.sinks.try_lock().is_some());
             if !registered.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let recorded = Arc::clone(&recorded);
-                coord.add_builtin_action_sink(Box::new(move |_| {
+                coord.add_builtin_action_sink(move |_| {
                     recorded.lock().push("late action");
-                }));
+                });
             }
-            // Callbacks can also read the published state and enqueue work.
+            // Deliveries can also read the published state and enqueue work.
             let _ = coord.snapshot();
             coord.enqueue(Input::Position(7));
-        }));
+        });
         let recorded = Arc::clone(&calls);
-        coord.add_action_sink(Box::new(move |_| recorded.lock().push("action")));
-        let recorded = Arc::clone(&calls);
-        coord.add_builtin_event_sink(Box::new(move |_| recorded.lock().push("builtin event")));
-        let recorded = Arc::clone(&calls);
-        coord.add_builtin_action_sink(Box::new(move |_| recorded.lock().push("builtin action")));
+        coord.add_builtin_action_sink(move |_| recorded.lock().push("builtin action"));
 
         let events = [PlaybackEvent::new(PlaybackEventKind::Seeked)];
         let actions = [PlaybackAction {
@@ -359,13 +440,28 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_prunes_subscribers_whose_receiver_is_gone() {
+        let coord = PlaybackCoordinator::new();
+        let mut kept = coord.subscribe_events();
+        drop(coord.subscribe_events());
+        drop(coord.subscribe_actions());
+        let events = [PlaybackEvent::new(PlaybackEventKind::Seeked)];
+        dispatch(&coord.shared, &events, &[]);
+        assert_eq!(coord.shared.sinks.lock().events.len(), 1);
+        assert!(coord.shared.sinks.lock().actions.is_empty());
+        assert!(kept.try_recv().is_ok());
+        assert!(kept.try_recv().is_err());
+    }
+
+    #[test]
     fn stop_drains_accepted_inputs_with_live_producer_handles() {
+        let rt = runtime();
         let mut coord = PlaybackCoordinator::new();
         let handle = coord.handle();
         handle.enqueue(Input::FileLoaded);
         handle.enqueue(Input::Position(42));
-        coord.start();
-        coord.stop();
+        coord.start(rt.handle());
+        assert!(rt.block_on(coord.stop()).is_ok());
         assert_eq!(coord.snapshot().presence, PlayerPresence::Present);
         assert_eq!(coord.snapshot().position_us, 42);
         assert!(coord.shared.tx.lock().is_none());
@@ -387,20 +483,20 @@ mod tests {
 
     #[test]
     fn worker_updates_snapshot_after_input() {
+        let rt = runtime();
         let mut coord = PlaybackCoordinator::new();
-        coord.start();
-        // Register a sink BEFORE enqueuing so the first dispatched batch
-        // signals the channel. Sinks fire on the worker thread after the
-        // snapshot is published, so receiving = snapshot is up-to-date.
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        coord.add_event_sink(Box::new(move |_ev| {
-            let _ = tx.try_send(());
-        }));
+        // Subscribe BEFORE enqueuing so the first dispatched batch reaches
+        // this queue. The worker publishes the snapshot before it sends, so
+        // receiving = snapshot is up-to-date.
+        let mut events = coord.subscribe_events();
+        coord.start(rt.handle());
         coord.enqueue(Input::FileLoaded);
-        rx.recv().expect("worker never published an event");
+        events
+            .blocking_recv()
+            .expect("worker never published an event");
         let s = coord.snapshot();
         assert_eq!(s.presence, PlayerPresence::Present);
         assert_eq!(s.phase, PlaybackPhase::Starting);
-        coord.stop();
+        assert!(rt.block_on(coord.stop()).is_ok());
     }
 }

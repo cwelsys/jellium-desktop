@@ -11,16 +11,15 @@
 //!   * The fullscreen-transition state machine (begin/end + tolerance
 //!     gate for the paint path)
 //!
-//! All mutable state lives behind a single `Mutex` — mirrors the C++
-//! `surface_mtx` discipline. Coarse locking is intentional: the paint
-//! path holds the lock during commit/flush, and finer-grained locking
-//! would risk null-attach vs. commit ordering races.
+//! All mutable state lives behind a single `Mutex`. Coarse locking is
+//! intentional: the paint path holds the lock during commit/flush, and
+//! finer-grained locking would risk null-attach vs. commit ordering races.
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 
 use jfn_gpu_paint::Surfaces;
 use jfn_platform_abi::Visibility;
@@ -292,7 +291,7 @@ impl PlatformSurface {
 }
 
 // =====================================================================
-// Wl-side state (one global, mutex-guarded — mirrors C++ surface_mtx)
+// Wl-side state (one global, mutex-guarded)
 // =====================================================================
 
 pub(crate) struct WlState {
@@ -318,7 +317,9 @@ pub(crate) struct WlState {
 
     pub was_fullscreen: bool,
 
-    pub gpu: Option<&'static Surfaces>,
+    /// The process's GPU device, held once the paint tier resolved to GPU
+    /// paint; `None` on the tiers whose frames never reach it.
+    pub gpu: Option<std::sync::Arc<Surfaces>>,
     /// When true, a software present routes through each surface's GPU paint
     /// worker (Vulkan WSI) instead of `wl_shm`.
     pub use_gpu_paint: bool,
@@ -345,21 +346,10 @@ impl DispatchState {
 /// that carries a buffer, the `wl_display.sync` of one that empties the
 /// surface.
 pub(crate) struct Callbacks {
-    armed: Mutex<Vec<(ObjectId, Arc<Signal>)>>,
+    /// Each armed callback with the sender that resolves its one waiter.
+    /// Dropping a sender resolves the waiter just as sending does.
+    armed: Mutex<Vec<(ObjectId, oneshot::Sender<()>)>>,
     closed: AtomicBool,
-}
-
-/// One acknowledgement's resolved flag and the parking spot for its waiter.
-struct Signal {
-    done: Mutex<bool>,
-    woken: Condvar,
-}
-
-impl Signal {
-    fn resolve(&self) {
-        *self.done.lock() = true;
-        self.woken.notify_all();
-    }
 }
 
 impl Callbacks {
@@ -372,16 +362,13 @@ impl Callbacks {
 
     /// Arms `callback` and hands back the token its `done` event resolves.
     pub(crate) fn arm(&'static self, callback: &WlCallback) -> Acked {
-        let signal = Arc::new(Signal {
-            done: Mutex::new(false),
-            woken: Condvar::new(),
-        });
+        let (resolve, resolved) = oneshot::channel();
         if self.closed.load(Ordering::Acquire) {
-            signal.resolve();
-            return Acked { signal };
+            let _ = resolve.send(());
+            return Acked { resolved };
         }
-        self.armed.lock().push((callback.id(), Arc::clone(&signal)));
-        Acked { signal }
+        self.armed.lock().push((callback.id(), resolve));
+        Acked { resolved }
     }
 
     pub(crate) fn note_done(&self, callback: &WlCallback) {
@@ -390,33 +377,32 @@ impl Callbacks {
         let Some(pos) = armed.iter().position(|(armed_id, _)| *armed_id == id) else {
             return;
         };
-        let (_, signal) = armed.swap_remove(pos);
+        let (_, resolve) = armed.swap_remove(pos);
         drop(armed);
-        signal.resolve();
+        let _ = resolve.send(());
     }
 
     /// Releases every waiter, so no acknowledgement outlives the connection.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let armed = std::mem::take(&mut *self.armed.lock());
-        for (_, signal) in armed {
-            signal.resolve();
+        for (_, resolve) in armed {
+            let _ = resolve.send(());
         }
     }
 }
 
 /// One compositor acknowledgement in flight.
 pub(crate) struct Acked {
-    signal: Arc<Signal>,
+    resolved: oneshot::Receiver<()>,
 }
 
 impl Acked {
-    /// Blocks until the compositor fired the callback, or the connection closed.
-    pub(crate) fn wait(self) {
-        let mut done = self.signal.done.lock();
-        while !*done {
-            self.signal.woken.wait(&mut done);
-        }
+    /// Resolves once the compositor fired the callback, or the connection
+    /// closed.
+    pub(crate) async fn wait(self) {
+        // A dropped sender is a closed connection: resolved either way.
+        let _ = self.resolved.await;
     }
 }
 
@@ -448,9 +434,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for DispatchState {
 }
 
 // =====================================================================
-// Dispatch impls — all no-ops; events we'd care about (wl_buffer.release,
-// dmabuf format/modifier) are intentionally ignored to match the C++
-// implementation's behavior.
+// Dispatch impls — all no-ops; the events we would care about
+// (wl_buffer.release, dmabuf format/modifier) are intentionally ignored.
 // =====================================================================
 
 macro_rules! noop_dispatch {
@@ -769,7 +754,7 @@ impl WlState {
 }
 
 impl WlState {
-    pub(crate) fn install_gpu_paint(&mut self, gpu: &'static Surfaces) {
+    pub(crate) fn install_gpu_paint(&mut self, gpu: std::sync::Arc<Surfaces>) {
         self.gpu = Some(gpu);
         self.use_gpu_paint = true;
     }

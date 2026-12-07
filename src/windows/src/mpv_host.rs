@@ -1,18 +1,19 @@
 //! Windows [`MpvHost`]: pre-create environment only.
 
-use jfn_platform_abi::{MpvHost, WindowDecorations};
+use jfn_platform_abi::{LocalBoxFuture, MpvHost, WindowDecorations};
 
 pub(crate) struct WindowsMpvHost;
 
 impl MpvHost for WindowsMpvHost {
-    fn prepare(
-        &self,
+    fn prepare<'a>(
+        &'a self,
         _configured: Option<WindowDecorations>,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+        _gpu: &'a jfn_gpu_paint::Surfaces,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         unsafe {
             std::env::set_var("MPV_WINDOW_ICON", "IDI_ICON1");
         }
-        Ok(())
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Windows publishes no exact logical size; mpv's `osd-dimensions` is the

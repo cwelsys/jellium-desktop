@@ -31,7 +31,8 @@ pub mod theme;
 
 use std::sync::OnceLock;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+use tokio::sync::{oneshot, watch};
 
 use actor::{Actor, Channel, Work};
 use jfn_platform_abi::{
@@ -48,8 +49,10 @@ pub struct ApplicationActions {
     ) -> Result<(), jfn_platform_abi::MenuOpenError>,
 }
 
-/// Owns its surface and actor. Drop requests a bounded stop. Unconfirmed
-/// termination pins the platform lease instead of allowing native destruction.
+/// Owns its surface and actor. [`Shell::shutdown`] stops the actor within a
+/// bound and frees the surface. Drop cannot wait: it requests the stop and
+/// pins the platform lease, as any unconfirmed termination does, instead of
+/// allowing native destruction.
 #[must_use = "the shell owns a render thread and native surface"]
 pub struct Shell {
     actor: Option<Actor>,
@@ -67,28 +70,29 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 /// One-shot evidence that the renderer can present. Waiting is bounded because
 /// native target acquisition can require an event loop that has not started yet.
 #[must_use = "the application must choose how to handle renderer readiness"]
-pub struct Readiness(std::sync::mpsc::Receiver<Result<(), LoopStartError>>);
+pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
-    pub fn wait(
+    pub async fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
         timeout: std::time::Duration,
     ) -> Result<(), ReadinessError> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        use tokio::sync::oneshot::error::TryRecvError;
+        let (sender, mut receiver) = oneshot::channel();
+        let ready = self.0;
         platform
             .platform()
-            .run_blocking(Box::new(move || {
-                let result = self
-                    .0
-                    .recv_timeout(timeout)
-                    .map_err(ReadinessError::Receive)
-                    .and_then(|result| result.map_err(ReadinessError::Renderer));
+            .run_blocking(Box::pin(async move {
+                let result = match tokio::time::timeout(timeout, ready).await {
+                    Ok(Ok(result)) => result.map_err(ReadinessError::Renderer),
+                    Ok(Err(_closed)) => Err(ReadinessError::Receive(TryRecvError::Closed)),
+                    Err(_elapsed) => Err(ReadinessError::Receive(TryRecvError::Empty)),
+                };
                 drop(sender.send(result));
             }))
+            .await
             .map_err(ReadinessError::Worker)?;
-        receiver
-            .recv_timeout(std::time::Duration::ZERO)
-            .map_err(ReadinessError::Receive)?
+        receiver.try_recv().map_err(ReadinessError::Receive)?
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -97,14 +101,13 @@ pub enum ReadinessError {
     Worker(jfn_platform_abi::BlockingError),
     #[error("shell renderer: {0}")]
     Renderer(LoopStartError),
+    /// `Empty`: no reply before the timeout. `Closed`: the replier is gone.
     #[error("shell readiness: {0}")]
-    Receive(std::sync::mpsc::RecvTimeoutError),
+    Receive(oneshot::error::TryRecvError),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    #[error("shell has no usable GPU adapter")]
-    NoAdapter,
     #[error("shell surface allocation failed")]
     SurfaceAllocation,
     #[error("shell receiver has already been claimed")]
@@ -123,15 +126,20 @@ pub enum ShellShutdownError {
     Unterminated(ShutdownOutcome),
     #[error("shell overlay unstacking: {0}")]
     Unstacked(#[from] jfn_platform_abi::StackError),
+    #[error("shell overlay surface: {0}")]
+    Surface(#[from] jfn_platform_abi::DetachError),
 }
 /// The actor's sender, created before any thread exists, so work posted before
 /// the render thread starts is delivered when it does.
 static CHANNEL: OnceLock<Channel> = OnceLock::new();
 static SURFACE: Mutex<Option<SurfaceHandle>> = Mutex::new(None);
 /// Set once the bundled font is in the global font database; [`wait_fonts_ready`]
-/// blocks on it.
-static FONTS_READY: (Mutex<Option<Result<(), FontWarmupError>>>, Condvar) =
-    (Mutex::new(None), Condvar::new());
+/// waits on it.
+static FONTS_READY: OnceLock<watch::Sender<Option<Result<(), FontWarmupError>>>> = OnceLock::new();
+
+fn fonts_ready() -> &'static watch::Sender<Option<Result<(), FontWarmupError>>> {
+    FONTS_READY.get_or_init(|| watch::channel(None).0)
+}
 
 pub(crate) fn publish_no_overlay() {
     let Some(lease) = jfn_platform_abi::try_lease() else {
@@ -144,16 +152,18 @@ pub(crate) fn publish_no_overlay() {
     ));
 }
 
-/// Opens the process's wgpu device, allocates the shell overlay surface,
-/// claims it for direct presentation, installs the shell input sink, the about
-/// handler and the decorations listener, and spawns the render actor.
+/// Allocates the shell overlay surface, claims it for direct presentation,
+/// installs the shell input sink, the about handler and the decorations
+/// listener, and spawns the render actor, which draws on `gpu`, the process's
+/// GPU device.
 ///
 /// Returns ownership of the actor and surface, or a synchronous startup failure.
 /// The returned readiness receiver reports renderer startup independently of
 /// surface and thread acquisition. The application chooses its failure policy.
 /// Must run after `Platform::init` and before `CefInitialize`.
-pub fn shell_start(
+pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
     metadata: metadata::ApplicationMetadata,
     actions: ApplicationActions,
 ) -> Result<(Shell, Readiness), StartError> {
@@ -161,10 +171,6 @@ pub fn shell_start(
     CLAIMED
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
-    if jfn_gpu_paint::Surfaces::init(None).is_none() {
-        publish_no_overlay();
-        return Err(StartError::NoAdapter);
-    }
 
     let plat = platform.platform();
     let surface = plat.alloc_surface(Visibility::Hidden, SurfacePlacement::Window);
@@ -179,6 +185,35 @@ pub fn shell_start(
         subscriptions: None,
         _thread: std::marker::PhantomData,
     };
+    // The shell's teardown waits, so it is awaited here on every path that
+    // does not hand the shell to the caller, an unwinding one included.
+    let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        attach(&mut shell, platform, gpu, metadata, actions)
+    }));
+    let failed = match attached {
+        Ok(Ok(readiness)) => return Ok((shell, readiness)),
+        Ok(Err(error)) => Ok(error),
+        Err(panic) => Err(panic),
+    };
+    if let Err(error) = shell.shutdown().await {
+        tracing::error!("shell drop: {error}");
+    }
+    match failed {
+        Ok(error) => Err(error),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// The part of [`shell_start`] that runs once the shell owns its surface.
+fn attach(
+    shell: &mut Shell,
+    platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+    metadata: metadata::ApplicationMetadata,
+    actions: ApplicationActions,
+) -> Result<Readiness, StartError> {
+    let plat = platform.platform();
+    let surface = shell.surface;
     jfn_platform_abi::stack::occupy(Plane::ShellOverlay, surface)?;
     *SURFACE.lock() = Some(surface);
 
@@ -188,10 +223,11 @@ pub fn shell_start(
 
     plat.set_titlebar_present(true);
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (ready_tx, ready_rx) = oneshot::channel();
     shell.actor = Some(Actor::spawn(
         surface,
         CHANNEL.get_or_init(Channel::new),
+        gpu,
         metadata,
         actions,
         platform.lease(),
@@ -213,27 +249,23 @@ pub fn shell_start(
         _window: window,
         _refresh: refresh,
     });
-    Ok((shell, Readiness(ready_rx)))
+    Ok(Readiness(ready_rx))
 }
 
 impl Shell {
-    pub fn shutdown(mut self) -> Result<(), ShellShutdownError> {
-        self.stop()
-    }
-
-    fn stop(&mut self) -> Result<(), ShellShutdownError> {
-        let Some(platform) = self.platform.take() else {
+    pub async fn shutdown(mut self) -> Result<(), ShellShutdownError> {
+        let Some(platform) = self.close() else {
             return Ok(());
         };
-        CLOSED.store(true, std::sync::atomic::Ordering::Release);
-        self.subscriptions.take();
-        // Serialize with any window callback that already obtained the surface.
-        *SURFACE.lock() = None;
         let result = if let Some(actor) = self.actor.take() {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            if let Err(error) = platform.platform().run_blocking(Box::new(move || {
-                let _delivery = sender.send(actor.join());
-            })) {
+            let (sender, mut receiver) = oneshot::channel();
+            let joined = platform
+                .platform()
+                .run_blocking(Box::pin(async move {
+                    let _delivery = sender.send(actor.join().await);
+                }))
+                .await;
+            if let Err(error) = joined {
                 tracing::error!("shell shutdown: {error}");
                 error.abandon();
             }
@@ -248,15 +280,36 @@ impl Shell {
             return Err(ShellShutdownError::Unterminated(result));
         }
         let unstacked = jfn_platform_abi::stack::vacate(Plane::ShellOverlay);
-        platform.platform().free_surface(self.surface);
-        Ok(unstacked?)
+        let freed = platform.platform().free_surface(self.surface);
+        // One error is returned; the second of two is reported here.
+        if let (Err(_), Err(freed)) = (&unstacked, &freed) {
+            tracing::error!("shell shutdown: {freed}");
+        }
+        unstacked?;
+        Ok(freed?)
+    }
+
+    /// Detaches the shell from the process; `None` once it already is.
+    fn close(&mut self) -> Option<jfn_platform_abi::PlatformLease> {
+        let platform = self.platform.take()?;
+        CLOSED.store(true, std::sync::atomic::Ordering::Release);
+        self.subscriptions.take();
+        // Serialize with any window callback that already obtained the surface.
+        *SURFACE.lock() = None;
+        Some(platform)
     }
 }
 impl Drop for Shell {
     fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::error!("shell drop: {error}");
+        let Some(platform) = self.close() else {
+            return;
+        };
+        if let Some(actor) = self.actor.take() {
+            actor.post(Work::Shutdown);
         }
+        // Nothing here confirms the render thread ended.
+        let _ = Box::leak(Box::new(platform));
+        tracing::error!("shell drop: termination unconfirmed");
     }
 }
 
@@ -355,18 +408,16 @@ pub fn shell_warm_fonts() -> FontWarmup {
     }
 }
 
-pub fn wait_fonts_ready() -> Result<(), FontWarmupError> {
-    let (lock, ready) = &FONTS_READY;
-    let mut result = lock.lock();
-    while result.is_none() {
-        ready.wait(&mut result);
-    }
+pub async fn wait_fonts_ready() -> Result<(), FontWarmupError> {
+    let mut ready = fonts_ready().subscribe();
+    let result = match ready.wait_for(Option::is_some).await {
+        Ok(result) => *result,
+        Err(_closed) => None,
+    };
     result.unwrap_or(Err(FontWarmupError::Panicked))
 }
 fn signal_fonts_ready(result: Result<(), FontWarmupError>) {
-    let (lock, ready) = &FONTS_READY;
-    *lock.lock() = Some(result);
-    ready.notify_all();
+    fonts_ready().send_replace(Some(result));
 }
 
 /// Opens the combined overlay on its About tab. Installed as
@@ -437,15 +488,15 @@ mod font_tests {
     use super::*;
     #[test]
     fn warmup_unwind_releases_waiter_with_failure() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let result = std::panic::catch_unwind(|| {
+        let (sender, mut receiver) = oneshot::channel();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             warm_fonts_with(
                 || std::panic::resume_unwind(Box::new("injected font failure")),
                 |result| {
                     assert!(sender.send(result).is_ok());
                 },
             )
-        });
+        }));
         assert!(result.is_err());
         assert!(matches!(
             receiver.try_recv(),
@@ -454,7 +505,7 @@ mod font_tests {
     }
     #[test]
     fn warmup_success_publishes_readiness_once() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, mut receiver) = oneshot::channel();
         warm_fonts_with(
             || {},
             |result| {

@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 use jfn_platform_abi::{
-    DisplayBackend, PaintFrame, Platform, Presented, Visibility, VisibilityCommit,
+    DisplayBackend, LocalBoxFuture, PaintFrame, Platform, Presented, Visibility, VisibilityCommit,
     WindowDecorations,
 };
 
@@ -193,8 +193,8 @@ impl jfn_platform_abi::MediaSink for SmtcSink {
         jfn_windows_sink::jfn_windows_sink_start_for(hwnd.0 as isize);
     }
 
-    fn stop(&self) {
-        jfn_windows_sink::jfn_windows_sink_stop();
+    fn stop(&self) -> std::thread::Result<()> {
+        jfn_windows_sink::jfn_windows_sink_stop()
     }
 }
 
@@ -217,19 +217,23 @@ impl Platform for WindowsPlatform {
         win_early_init();
     }
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-        mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        win_init(mpv)
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        _rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
+        _mpv: *mut c_void,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(win_init(gpu))
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        win_cleanup().map_err(|e| jfn_platform_abi::DetachError::new("Windows cleanup", e))
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async {
+            win_cleanup().map_err(|e| jfn_platform_abi::DetachError::new("Windows cleanup", e))
+        })
     }
 
     // mpv's window is gone by the time this runs and the compositor devices
@@ -274,12 +278,15 @@ impl Platform for WindowsPlatform {
         _placement: jfn_platform_abi::SurfacePlacement,
     ) -> SurfaceHandle {
         let s = crate::render::alloc();
-        crate::render::set_visibility(s, initial).acknowledged();
+        // Applied before the call returns; there is no acknowledgement to
+        // wait for.
+        let _applied = crate::render::set_visibility(s, initial);
         s
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         crate::render::free(s);
+        Ok(())
     }
 
     fn surface_present<'a>(
@@ -343,8 +350,10 @@ impl Platform for WindowsPlatform {
         })
     }
 
-    fn on_window_handle_changed(&self, id: i64) {
-        crate::platform::win_on_window_handle_changed(id);
+    // before `init` there is no composition target, and the rebind returns
+    // at once
+    fn on_window_handle_changed(&self, id: i64) -> LocalBoxFuture<'_, ()> {
+        Box::pin(crate::platform::win_on_window_handle_changed(id))
     }
 
     fn set_fullscreen(&self, v: bool) {
@@ -433,8 +442,8 @@ impl Platform for WindowsPlatform {
         let _ = std::process::Command::new("explorer").arg(native).spawn();
     }
 
-    fn install_shutdown_handler(&self, on_shutdown: fn()) {
-        crate::process::install_shutdown(on_shutdown);
+    fn install_shutdown_handler(&self, rt: &tokio::runtime::Handle, on_shutdown: fn()) {
+        crate::process::install_shutdown(rt, on_shutdown);
     }
 }
 

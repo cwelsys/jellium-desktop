@@ -22,7 +22,8 @@ enum Phase {
 }
 
 struct ProbeState {
-    _owner: crossbeam_channel::Sender<std::convert::Infallible>,
+    /// Dropped with the probe; the session observes that as a closed channel.
+    _owner: tokio::sync::mpsc::UnboundedReceiver<std::convert::Infallible>,
     url: String,
     phase: Phase,
     base: String,
@@ -38,20 +39,18 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// Answers with the canonical base URL of the Jellyfin server `url`
-    /// resolves to, and with nothing else: a URL that resolves to no Jellyfin
-    /// server answers `None`, on the CEF UI thread.
+    /// Probes `url` and calls `on_done` on the CEF UI thread with the canonical
+    /// base URL of the Jellyfin server it resolves to, or with `None` when it
+    /// resolves to none.
     ///
-    /// Callable from any thread: `CefURLRequest::Create` is UI-thread-only
-    /// under a multi-threaded message loop, so the request is built inside a
-    /// posted TID_UI task and its handle is published back into the returned
-    /// `Probe`.
+    /// Callable from any thread: the request is built inside a posted TID_UI
+    /// task, because `CefURLRequest::Create` is UI-thread-only.
     pub(crate) fn start(
         session: Arc<crate::runtime::Session>,
         url: &str,
         on_done: ProbeCallback,
     ) -> Probe {
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let (disconnected, owner) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(ProbeState {
             _owner: owner,
             url: normalize_input(url),

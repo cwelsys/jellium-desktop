@@ -1,10 +1,4 @@
 //! Wayland-backend `Platform::init` / `Platform::cleanup` body.
-//!
-//! Drives the per-process Wayland subsystems in order: read mpv's
-//! wayland-display and -surface handles, prime the cached fullscreen,
-//! wire input, bring up the core state, install mpv's close-cb
-//! trampoline, init EGL, probe dmabuf support, attach the KDE palette
-//! manager, start the input thread, and bring up the clipboard reader.
 
 use std::ffi::c_void;
 
@@ -63,8 +57,9 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 // init / cleanup
 // =====================================================================
 
-pub(crate) fn init(
+pub(crate) async fn init(
     rt: &'static crate::runtime::WlRuntime,
+    gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
     use jfn_platform_abi::PlatformInitError as Error;
     let Some(display) = crate::app_conn::app_display(rt) else {
@@ -125,13 +120,7 @@ pub(crate) fn init(
     }
 
     if want_gpu_paint {
-        match jfn_gpu_paint::Surfaces::init(None) {
-            Some(gpu) => core.install_gpu_paint(gpu),
-            None => {
-                tracing::info!("paint: no usable GPU device; using wl_shm");
-                resolved = Req::Shm;
-            }
-        }
+        core.install_gpu_paint(gpu);
     }
 
     if rt.set_core(core).is_err() {
@@ -163,24 +152,29 @@ pub(crate) fn init(
     Ok(())
 }
 
-pub(crate) fn cleanup(
+pub(crate) async fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
-) -> Result<(), jfn_platform_abi::MenuShutdownError> {
+) -> Result<(), jfn_platform_abi::DetachError> {
+    use jfn_platform_abi::DetachError;
     // KDE palette: KWin atomically drops the palette object with the
     // window. The scheme file is unlinked separately via
     // kde_palette::post_window_cleanup after mpv tears down the surface.
-    jfn_linux_util::dbus::shutdown();
+    jfn_linux_util::dbus::shutdown().await;
     rt.selections().cleanup();
     // Must precede root_window::cleanup: the menu's teardown ops go through
     // the root thread's queue.
     let menu = rt
         .menu()
-        .map_or(Ok(()), jfn_platform_abi::MenuHost::shutdown);
+        .map_or(Ok(()), jfn_platform_abi::MenuHost::shutdown)
+        .map_err(|e| DetachError::new("Wayland menu shutdown", e));
     // Stop the app-owned toplevel thread before mpv's VO-teardown roundtrip;
     // otherwise it holds a wl_display read barrier and the roundtrip hangs when
     // no video ever played (a quiet display never wakes its poll).
-    crate::root_window::cleanup(rt);
-    crate::input_lifecycle::lifecycle_cleanup(rt);
-    // Rust-side WlState lives until process exit (mirrors C++ globals).
-    menu
+    let root = DetachError::joined("Wayland root window", crate::root_window::cleanup(rt));
+    let input = DetachError::joined(
+        "Wayland input",
+        crate::input_lifecycle::lifecycle_cleanup(rt),
+    );
+    // WlState lives until process exit.
+    DetachError::first([menu, root, input])
 }

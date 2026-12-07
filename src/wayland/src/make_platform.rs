@@ -18,6 +18,7 @@ use crate::paint_override::WlPaintOverride;
 use crate::runtime::WlRuntime;
 use crate::wl_ops;
 
+use jfn_platform_abi::LocalBoxFuture;
 use jfn_platform_abi::cursor::CursorShape;
 pub use jfn_platform_abi::{
     DisplayBackend, IdleInhibitLevel, JfnRect, OnText, PaintFrame, Platform, Presented, ResizeGate,
@@ -114,22 +115,25 @@ impl Platform for WaylandPlatform {
         self.rt().probe_decorations();
     }
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         _mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        crate::lifecycle::init(self.rt())?;
-        jfn_linux_util::dbus::start();
-        Ok(())
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move {
+            crate::lifecycle::init(self.rt(), gpu).await?;
+            jfn_linux_util::dbus::start(rt);
+            Ok(())
+        })
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        crate::lifecycle::cleanup(self.rt())
-            .map_err(|e| jfn_platform_abi::DetachError::new("Wayland menu shutdown", e))
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async move { crate::lifecycle::cleanup(self.rt()).await })
     }
 
     fn post_window_cleanup(
@@ -151,11 +155,11 @@ impl Platform for WaylandPlatform {
         SurfaceHandle::from_ptr(wl_ops::alloc_surface(self.rt(), initial, placement) as *mut c_void)
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         wl_ops::free_surface(
             self.rt(),
             s.as_ptr() as *mut crate::wl_state::PlatformSurface,
-        );
+        )
     }
 
     fn surface_present<'a>(
@@ -393,6 +397,10 @@ impl Platform for WaylandPlatform {
 
 /// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
 /// the selected backend is Wayland.
-pub fn make_wayland_platform(paint_request: Option<WlPaintOverride>) -> Box<dyn Platform> {
-    Box::new(WaylandPlatform::new(paint_request))
+pub fn make_wayland_platform(
+    paint_request: Option<WlPaintOverride>,
+) -> (Box<dyn Platform>, impl Future<Output = ()>) {
+    let platform = WaylandPlatform::new(paint_request);
+    let runtime = platform.rt();
+    (Box::new(platform), runtime.decorations_probed())
 }

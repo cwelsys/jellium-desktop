@@ -4,7 +4,7 @@
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
 use crate::shell::metadata::ApplicationMetadata;
 use clap::Parser;
@@ -34,7 +34,7 @@ static WEB_OVERLAY: parking_lot::Mutex<Option<jfn_cef::WebOverlay>> = parking_lo
 enum RuntimeShutdownError {
     #[error(transparent)]
     Manager(#[from] crate::manager::ManagerError),
-    #[error("the shutdown manager thread could not be joined")]
+    #[error("the shutdown manager task did not run to its end")]
     ManagerJoinFailed,
 }
 
@@ -54,8 +54,6 @@ struct ReadyBoot {
 
 #[derive(Debug, thiserror::Error)]
 enum BootError {
-    #[error("startup shutdown-wake thread: {0}")]
-    Wake(#[from] std::io::Error),
     #[error("startup canceled by a shutdown request")]
     Canceled,
     #[error("mpv terminated before its window became ready")]
@@ -162,7 +160,9 @@ fn wake_mpv_on_window_change() -> jfn_platform_abi::WindowSubscription {
     jfn_platform_abi::subscribe_window_changed(jfn_mpv::api::jfn_mpv_wakeup)
 }
 
-fn setup_mpv_environment() -> Result<(), jfn_platform_abi::PlatformInitError> {
+async fn setup_mpv_environment(
+    gpu: &jfn_gpu_paint::Surfaces,
+) -> Result<(), jfn_platform_abi::PlatformInitError> {
     let mpv_home = jfn_paths::mpv_home();
     unsafe {
         std::env::set_var("MPV_HOME", &mpv_home);
@@ -170,7 +170,8 @@ fn setup_mpv_environment() -> Result<(), jfn_platform_abi::PlatformInitError> {
 
     plat()
         .mpv_host()
-        .prepare(jfn_config::configured_window_decorations())
+        .prepare(jfn_config::configured_window_decorations(), gpu)
+        .await
 }
 
 struct StartupOptions {
@@ -294,55 +295,80 @@ fn init_mpv_handle(opts: MpvInitOptions<'_>) -> *mut jfn_mpv::sys::mpv_handle {
     unsafe { jfn_mpv::boot::jfn_mpv_handle_init(&boot as *const _) }
 }
 
-/// Returns the completed boot state or the reason startup stopped.
-fn wait_for_vo_window(mut boot: BackgroundCapture) -> Result<ReadyBoot, BootError> {
-    use std::ops::ControlFlow::{Break, Continue};
-    let _shutdown_wake = crate::manager::BootShutdownWake::start()?;
-    tracing::info!(target: "Main", "Waiting for mpv window...");
-    let started = std::time::Instant::now();
-    let mut outcome = Err(BootError::MpvTerminated);
-    plat().mpv_host().run_vo_wait(&mut |wait| {
+/// The boot wait's state: one turn drains mpv's queue into it.
+struct BootPump {
+    boot: BackgroundCapture,
+    outcome: Result<ReadyBoot, BootError>,
+}
+impl BootPump {
+    async fn drain(&mut self, wait: jfn_platform_abi::VoWait) -> std::ops::ControlFlow<()> {
+        use std::ops::ControlFlow::{Break, Continue};
         if jfn_playback::shutdown::jfn_shutting_down() {
-            outcome = Err(BootError::Canceled);
+            self.outcome = Err(BootError::Canceled);
             return Break(());
         }
         loop {
-            match consume_boot_event(
-                &mut boot,
-                jfn_mpv::api::wait_event_owned(jfn_mpv::api::NO_WAIT),
-            ) {
+            let event = jfn_mpv::api::wait_event_owned(jfn_mpv::api::NO_WAIT);
+            match consume_boot_event(&mut self.boot, event).await {
                 BootEvent::Idle => break,
                 BootEvent::Fatal => return Break(()),
                 BootEvent::Ingest(error) => {
-                    outcome = Err(error.into());
+                    self.outcome = Err(error.into());
                     return Break(());
                 }
                 BootEvent::Consumed => {}
             }
         }
-        if let Some(ready) = boot_progress(&boot) {
-            outcome = Ok(ready);
+        if let Some(ready) = boot_progress(&self.boot) {
+            self.outcome = Ok(ready);
             return Break(());
         }
         if wait == jfn_platform_abi::VoWait::Event {
-            match consume_boot_event(
-                &mut boot,
-                jfn_mpv::api::wait_event_owned(jfn_mpv::api::WAIT_FOREVER),
-            ) {
+            let event = jfn_mpv::api::wait_event_owned(jfn_mpv::api::WAIT_FOREVER);
+            match consume_boot_event(&mut self.boot, event).await {
                 BootEvent::Fatal => return Break(()),
                 BootEvent::Ingest(error) => {
-                    outcome = Err(error.into());
+                    self.outcome = Err(error.into());
                     return Break(());
                 }
                 BootEvent::Idle | BootEvent::Consumed => {}
             }
         }
         Continue(())
-    });
-    if outcome.is_ok() {
+    }
+}
+impl jfn_platform_abi::VoPump for BootPump {
+    fn turn(
+        &mut self,
+        wait: jfn_platform_abi::VoWait,
+    ) -> jfn_platform_abi::LocalBoxFuture<'_, std::ops::ControlFlow<()>> {
+        Box::pin(self.drain(wait))
+    }
+}
+
+/// Returns the completed boot state or the reason startup stopped.
+async fn wait_for_vo_window(
+    rt: &tokio::runtime::Handle,
+    boot: BackgroundCapture,
+) -> Result<ReadyBoot, BootError> {
+    let shutdown_wake = crate::manager::BootShutdownWake::start(rt);
+    tracing::info!(target: "Main", "Waiting for mpv window...");
+    let started = std::time::Instant::now();
+    let mut pump = BootPump {
+        boot,
+        outcome: Err(BootError::MpvTerminated),
+    };
+    let waited = caught(plat().mpv_host().run_vo_wait(&mut pump)).await;
+    if waited.is_ok() && pump.outcome.is_ok() {
         tracing::info!(target: "Main", "mpv window ready in {} ms", started.elapsed().as_millis());
     }
-    outcome
+    // The wake task has ended on every path out of the wait, an unwinding one
+    // included.
+    shutdown_wake.stop().await;
+    match waited {
+        Ok(()) => pump.outcome,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 fn publish_device_profile(mpv_raw: *mut jfn_mpv::sys::mpv_handle) {
@@ -378,8 +404,10 @@ fn publish_device_profile(mpv_raw: *mut jfn_mpv::sys::mpv_handle) {
 
 /// Consumes the browser bootstrap and returns its initialized session.
 fn initialize_cef(
+    rt: &tokio::runtime::Handle,
     runtime: BrowserCef,
     platform: &jfn_platform_abi::PlatformRuntime,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
     opts: &StartupOptions,
 ) -> Result<CefInit, jfn_cef::InitError> {
     let shared_textures = plat().shared_texture_supported() && !opts.disable_gpu_compositing;
@@ -387,6 +415,8 @@ fn initialize_cef(
     let started = std::time::Instant::now();
     let runtime = runtime.initialize(
         platform,
+        gpu,
+        rt,
         jfn_cef::InitOptions {
             log_severity: cef_severity_for_cef_filter(),
             remote_debugging_port: opts.remote_debugging_port,
@@ -409,39 +439,55 @@ struct PlaybackCoordination {
     stopped: bool,
 }
 
-struct StoppedPlayback;
+/// How the producers' threads ended when they were joined.
+struct StoppedPlayback {
+    media: std::thread::Result<()>,
+    ingest: std::thread::Result<()>,
+}
 
 impl PlaybackCoordination {
     fn stop(mut self) -> StoppedPlayback {
-        let stopped = StoppedPlayback;
         self.stopped = true;
-        plat().media_session().stop();
-        jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
-        stopped
+        StoppedPlayback {
+            media: plat().media_session().stop(),
+            ingest: jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread(),
+        }
     }
 }
 
+/// Drop cannot wait for the coordinator: it stops the producers only.
 impl Drop for PlaybackCoordination {
     fn drop(&mut self) {
         if !self.stopped {
-            let _shutdown = StoppedPlayback;
-            plat().media_session().stop();
-            jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
+            let media = plat().media_session().stop();
+            let ingest = jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
+            if media.is_err() || ingest.is_err() {
+                tracing::error!(target: "Main", "a playback producer thread panicked");
+            }
         }
     }
 }
 impl StoppedPlayback {
-    fn shutdown(self) {
-        drop(self);
-    }
-}
-impl Drop for StoppedPlayback {
-    fn drop(&mut self) {
-        jfn_playback::ffi::jfn_playback_shutdown();
+    /// Every thread of playback that panicked, the coordinator's included.
+    async fn shutdown(self) -> Vec<CleanupError> {
+        let coordinator = jfn_playback::ffi::jfn_playback_shutdown().await;
+        [
+            joined("media sink", self.media),
+            joined("mpv ingest", self.ingest),
+            joined("playback coordinator", coordinator),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect()
     }
 }
 
-fn initialize_playback_coordination() -> PlaybackCoordination {
+/// A thread joined during cleanup: a failure when it panicked.
+fn joined(thread: &'static str, result: std::thread::Result<()>) -> Result<(), CleanupError> {
+    result.map_err(|_panic| CleanupError::ThreadPanicked(thread))
+}
+
+fn initialize_playback_coordination(rt: &tokio::runtime::Handle) -> PlaybackCoordination {
     jfn_playback::idle_inhibit_sink::jfn_playback_set_idle_inhibit_handler(Some(h_idle_inhibit));
     jfn_playback::theme_color_sink::jfn_playback_set_theme_video_mode_handler(Some(
         h_theme_video_mode,
@@ -466,7 +512,7 @@ fn initialize_playback_coordination() -> PlaybackCoordination {
     });
 
     // The coordinator reconciles immediately, so install every sink first.
-    jfn_playback::ffi::jfn_playback_init();
+    jfn_playback::ffi::jfn_playback_init(rt);
     PlaybackCoordination { stopped: false }
 }
 
@@ -474,6 +520,10 @@ fn initialize_playback_coordination() -> PlaybackCoordination {
 enum CleanupError {
     #[error("mpv termination unconfirmed: {0}")]
     Termination(String),
+    #[error(transparent)]
+    Fonts(#[from] crate::shell::FontWarmupError),
+    #[error("{0} thread panicked")]
+    ThreadPanicked(&'static str),
     #[error(transparent)]
     Shell(#[from] crate::shell::ShellShutdownError),
     #[error(transparent)]
@@ -518,25 +568,53 @@ impl MpvRuntime {
     fn raw(&self) -> *mut jfn_mpv::sys::mpv_handle {
         self.raw.as_ptr()
     }
-    fn terminate(mut self) -> Result<(), jfn_platform_abi::BlockingError> {
-        self.stop()
-    }
-    fn stop(&mut self) -> Result<(), jfn_platform_abi::BlockingError> {
-        if !std::mem::replace(&mut self.armed, false) {
+    async fn stop(&mut self) -> Result<(), jfn_platform_abi::BlockingError> {
+        if !self.disarm() {
             return Ok(());
         }
+        plat()
+            .run_blocking(Box::pin(async {
+                jfn_mpv::boot::jfn_mpv_handle_terminate();
+            }))
+            .await
+    }
+    /// The end of the cleanup that owns the runtime: `cleaned` is how that
+    /// cleanup ended, under [`caught`].
+    async fn leave<T>(mut self, cleaned: std::thread::Result<T>) -> T {
+        match cleaned {
+            Ok(value) => {
+                if self.armed {
+                    let _ = Box::leak(Box::new(self));
+                }
+                value
+            }
+            Err(panic) => {
+                if let Err(error) = self.stop().await {
+                    tracing::error!(target: "Main", "mpv termination retained: {error}");
+                    error.abandon();
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+    /// Stops what feeds the handle; `false` once that already happened.
+    fn disarm(&mut self) -> bool {
+        if !std::mem::replace(&mut self.armed, false) {
+            return false;
+        }
         self.window_wake.take();
-        jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread();
-        // On rejection the returned work retains termination authority; it may
-        // be retried before the retained PostWindowCleanup is completed.
-        plat().run_blocking(Box::new(jfn_mpv::boot::jfn_mpv_handle_terminate))
+        // [`PlaybackCoordination::stop`] joins these threads first on the
+        // ordinary path, and reports their panic through cleanup.
+        if jfn_playback::ingest_driver::jfn_playback_stop_mpv_event_thread().is_err() {
+            tracing::error!(target: "Main", "an mpv event thread panicked");
+        }
+        true
     }
 }
 impl Drop for MpvRuntime {
     fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            tracing::error!(target: "Main", "mpv termination retained: {error}");
-            error.abandon();
+        if self.disarm() {
+            tracing::error!(target: "Main", "mpv termination skipped: dropped without teardown");
         }
     }
 }
@@ -549,13 +627,15 @@ struct PreparedNative {
 struct MpvNative {
     prepared: jfn_platform_abi::PreparedPlatform,
     mpv: MpvRuntime,
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 struct InitializedNative {
     platform: jfn_platform_abi::PlatformRuntime,
     mpv: MpvRuntime,
+    gpu: Arc<jfn_gpu_paint::Surfaces>,
 }
 trait NativePhase {
-    fn cleanup(self) -> Result<(), CleanupErrors>;
+    async fn cleanup(self) -> Result<(), CleanupErrors>;
 }
 fn detached(error: jfn_platform_abi::DetachError, rest: Result<(), CleanupError>) -> CleanupErrors {
     let mut failures = vec![CleanupError::from(error)];
@@ -576,7 +656,7 @@ fn post_window_failure(
     }
 }
 impl NativePhase for PreparedNative {
-    fn cleanup(self) -> Result<(), CleanupErrors> {
+    async fn cleanup(self) -> Result<(), CleanupErrors> {
         let failed = |failure| match failure {
             jfn_platform_abi::PostWindowError::<std::convert::Infallible>::Termination {
                 error,
@@ -586,7 +666,8 @@ impl NativePhase for PreparedNative {
         };
         match self
             .prepared
-            .cleanup(|| Ok::<(), std::convert::Infallible>(()))
+            .cleanup(std::future::ready(Ok::<(), std::convert::Infallible>(())))
+            .await
         {
             Ok(()) => Ok(()),
             Err(jfn_platform_abi::PreparedCleanupError::PostWindow(failure)) => {
@@ -599,41 +680,55 @@ impl NativePhase for PreparedNative {
     }
 }
 impl NativePhase for MpvNative {
-    fn cleanup(self) -> Result<(), CleanupErrors> {
-        match self.prepared.cleanup(|| self.mpv.terminate()) {
-            Ok(()) => Ok(()),
-            Err(jfn_platform_abi::PreparedCleanupError::PostWindow(failure)) => {
-                Err(CleanupErrors(vec![post_window_failure(failure)]))
+    async fn cleanup(self) -> Result<(), CleanupErrors> {
+        let Self {
+            prepared, mut mpv, ..
+        } = self;
+        let cleaned = caught(async {
+            match prepared.cleanup(mpv.stop()).await {
+                Ok(()) => Ok(()),
+                Err(jfn_platform_abi::PreparedCleanupError::PostWindow(failure)) => {
+                    Err(CleanupErrors(vec![post_window_failure(failure)]))
+                }
+                Err(jfn_platform_abi::PreparedCleanupError::Detach { error, rest }) => {
+                    Err(detached(error, rest.map_err(post_window_failure)))
+                }
             }
-            Err(jfn_platform_abi::PreparedCleanupError::Detach { error, rest }) => {
-                Err(detached(error, rest.map_err(post_window_failure)))
-            }
-        }
+        })
+        .await;
+        mpv.leave(cleaned).await
     }
 }
 impl NativePhase for InitializedNative {
-    fn cleanup(self) -> Result<(), CleanupErrors> {
-        self.platform
-            .platform()
-            .set_idle_inhibit(IdleInhibitLevel::None);
-        let failure = match self.platform.cleanup(|| self.mpv.terminate()) {
-            Ok(()) => return Ok(()),
-            Err(jfn_platform_abi::PlatformCleanupError::Busy { runtime, terminate }) => {
-                let _ = Box::leak(Box::new((runtime, terminate)));
-                jfn_platform_abi::PlatformBusy.into()
-            }
-            Err(jfn_platform_abi::PlatformCleanupError::Termination { error, post_window }) => {
-                post_window_failure(jfn_platform_abi::PostWindowError::Termination {
-                    error,
-                    post_window,
-                })
-            }
-            Err(jfn_platform_abi::PlatformCleanupError::HostRelease(error)) => error.into(),
-            Err(jfn_platform_abi::PlatformCleanupError::Detach { error, rest }) => {
-                return Err(detached(error, rest.map_err(post_window_failure)));
-            }
-        };
-        Err(CleanupErrors(vec![failure]))
+    async fn cleanup(self) -> Result<(), CleanupErrors> {
+        let Self {
+            platform, mut mpv, ..
+        } = self;
+        platform.platform().set_idle_inhibit(IdleInhibitLevel::None);
+        let cleaned = caught(async {
+            let failure = match platform.cleanup(mpv.stop()).await {
+                Ok(()) => return Ok(()),
+                Err(jfn_platform_abi::PlatformCleanupError::Busy { runtime, .. }) => {
+                    // The termination only borrows mpv, which
+                    // [`MpvRuntime::leave`] retains beside the runtime.
+                    let _ = Box::leak(Box::new(runtime));
+                    jfn_platform_abi::PlatformBusy.into()
+                }
+                Err(jfn_platform_abi::PlatformCleanupError::Termination { error, post_window }) => {
+                    post_window_failure(jfn_platform_abi::PostWindowError::Termination {
+                        error,
+                        post_window,
+                    })
+                }
+                Err(jfn_platform_abi::PlatformCleanupError::HostRelease(error)) => error.into(),
+                Err(jfn_platform_abi::PlatformCleanupError::Detach { error, rest }) => {
+                    return Err(detached(error, rest.map_err(post_window_failure)));
+                }
+            };
+            Err(CleanupErrors(vec![failure]))
+        })
+        .await;
+        mpv.leave(cleaned).await
     }
 }
 struct NativeOwner<P: NativePhase>(Option<P>);
@@ -657,45 +752,55 @@ impl<P: NativePhase> NativeOwner<P> {
             .expect("native phase already consumed by teardown")
     }
 
-    fn cleanup(&mut self) -> Result<(), CleanupErrors> {
-        self.0.take().map_or(Ok(()), NativePhase::cleanup)
+    async fn cleanup(&mut self) -> Result<(), CleanupErrors> {
+        match self.0.take() {
+            Some(phase) => phase.cleanup().await,
+            None => Ok(()),
+        }
     }
 }
 impl<P: NativePhase> Drop for NativeOwner<P> {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
-            tracing::error!(target: "Main", "native cleanup: {error}");
+        if self.0.is_some() {
+            tracing::error!(target: "Main", "native cleanup skipped: dropped without teardown");
         }
     }
 }
 
-/// Field drop order is intentional: producers and CEF drain before native
+/// Cleanup order is intentional: producers and CEF drain before native
 /// backend cleanup, mpv termination, and post-window cleanup.
 struct StartupResources<P: NativePhase> {
     services: Services,
     native: NativeOwner<P>,
 }
 impl StartupResources<PreparedNative> {
-    fn with_mpv(mut self, mpv: MpvRuntime) -> StartupResources<MpvNative> {
+    fn with_mpv(
+        &mut self,
+        mpv: MpvRuntime,
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
+    ) -> StartupResources<MpvNative> {
         let PreparedNative { prepared } = self.native.take();
         StartupResources {
-            services: self.services,
-            native: NativeOwner(Some(MpvNative { prepared, mpv })),
+            services: self.services.advance(),
+            native: NativeOwner(Some(MpvNative { prepared, mpv, gpu })),
         }
     }
 }
 impl StartupResources<MpvNative> {
-    fn initialize(
-        mut self,
+    /// A failure leaves this phase in place for the scope that owns it.
+    async fn initialize(
+        &mut self,
+        rt: &tokio::runtime::Handle,
     ) -> Result<StartupResources<InitializedNative>, jfn_platform_abi::PlatformInitError> {
-        let MpvNative { prepared, mpv } = self.native.take();
-        match prepared.initialize(mpv.raw().cast()) {
+        let MpvNative { prepared, mpv, gpu } = self.native.take();
+        let initialized = prepared.initialize(rt, Arc::clone(&gpu), mpv.raw().cast());
+        match initialized.await {
             Ok(platform) => Ok(StartupResources {
-                services: self.services,
-                native: NativeOwner(Some(InitializedNative { platform, mpv })),
+                services: self.services.advance(),
+                native: NativeOwner(Some(InitializedNative { platform, mpv, gpu })),
             }),
             Err((error, prepared)) => {
-                self.native.0 = Some(MpvNative { prepared, mpv });
+                self.native.0 = Some(MpvNative { prepared, mpv, gpu });
                 Err(error)
             }
         }
@@ -710,12 +815,53 @@ struct Services {
     playback: Option<PlaybackCoordination>,
 }
 impl Services {
-    fn cleanup(&mut self) -> Result<(), CleanupErrors> {
+    /// Services with nothing left to clean up.
+    fn spent() -> Self {
+        Self {
+            cleaned: true,
+            fonts: None,
+            cef: None,
+            shell: None,
+            playback: None,
+        }
+    }
+
+    /// Hands the services to the next phase's owner; these become spent.
+    fn advance(&mut self) -> Self {
+        std::mem::replace(self, Self::spent())
+    }
+
+    async fn cleanup(&mut self) -> Result<(), CleanupErrors> {
         if std::mem::replace(&mut self.cleaned, true) {
             return Ok(());
         }
-        if let Some(fonts) = self.fonts.take() {
-            let _ = fonts.join();
+        let mut stopped = None;
+        let drained = caught(self.drain(&mut stopped)).await;
+        let stopped = stopped.or_else(|| self.playback.take().map(PlaybackCoordination::stop));
+        let playback = match stopped {
+            Some(playback) => playback.shutdown().await,
+            None => Vec::new(),
+        };
+        let mut failures = match drained {
+            Ok(failures) => failures,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        failures.extend(playback);
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(CleanupErrors(failures))
+        }
+    }
+
+    /// Everything [`Self::cleanup`] does ahead of the coordinator's shutdown.
+    /// Playback, once stopped, is left in `stopped` for the caller.
+    async fn drain(&mut self, stopped: &mut Option<StoppedPlayback>) -> Vec<CleanupError> {
+        let mut failures = Vec::new();
+        if let Some(fonts) = self.fonts.take()
+            && let Err(error) = fonts.join()
+        {
+            failures.push(error.into());
         }
         plat().mpv_host().detach();
         if let Some(host) = plat().cef_host() {
@@ -724,42 +870,45 @@ impl Services {
         jfn_color::theme::jfn_theme_color_shutdown();
         #[cfg(target_os = "linux")]
         jfn_tray::stop();
-        let playback = self.playback.take().map(PlaybackCoordination::stop);
-        jfn_config::settings_shutdown_save_worker();
-        let mut failures = Vec::new();
+        *stopped = self.playback.take().map(PlaybackCoordination::stop);
+        if let Err(error) = joined(
+            "config save worker",
+            jfn_config::settings_shutdown_save_worker(),
+        ) {
+            failures.push(error);
+        }
         if let Some(shell) = self.shell.take()
-            && let Err(error) = shell.shutdown()
+            && let Err(error) = shell.shutdown().await
         {
             failures.push(error.into());
         }
         WEB_OVERLAY.lock().take();
         if let Some(mut cef) = self.cef.take()
-            && let Err(error) = cef.runtime.try_shutdown()
+            && let Err(error) = cef.runtime.try_shutdown().await
         {
             failures.push(error.into());
             cef.runtime.abandon();
         }
-        if let Some(playback) = playback {
-            playback.shutdown();
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(CleanupErrors(failures))
-        }
+        failures
     }
 }
 impl Drop for Services {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
-            tracing::error!(target: "Main", "startup/runtime cleanup: {error}");
+        if !self.cleaned {
+            tracing::error!(target: "Main", "startup/runtime cleanup skipped: dropped without teardown");
         }
     }
 }
 impl<P: NativePhase> StartupResources<P> {
-    fn cleanup(&mut self) -> Result<(), CleanupErrors> {
-        let mut failures = self.services.cleanup().err().map_or_else(Vec::new, |e| e.0);
-        if let Err(errors) = self.native.cleanup() {
+    async fn cleanup(&mut self) -> Result<(), CleanupErrors> {
+        let services = caught(self.services.cleanup()).await;
+        let native = self.native.cleanup().await;
+        let services = match services {
+            Ok(services) => services,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        let mut failures = services.err().map_or_else(Vec::new, |e| e.0);
+        if let Err(errors) = native {
             failures.extend(errors.0);
         }
         if failures.is_empty() {
@@ -768,29 +917,33 @@ impl<P: NativePhase> StartupResources<P> {
             Err(CleanupErrors(failures))
         }
     }
+
+    /// The end of the scope that owns these resources: `outcome` is how the
+    /// scope's body ended, under [`caught`].
+    async fn leave<T>(&mut self, outcome: std::thread::Result<T>) -> T {
+        if let Err(error) = self.cleanup().await {
+            tracing::error!(target: "Main", "startup/runtime cleanup: {error}");
+        }
+        match outcome {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
 }
 
-type ManagerThread = JoinHandle<Result<(), crate::manager::ManagerError>>;
-
-#[derive(Debug, thiserror::Error)]
-enum OverlayStartupError {
-    #[error(transparent)]
-    Registration(#[from] jfn_cef::web_overlay::OverlayStartError),
-    #[error("shutdown manager thread spawn: {0}")]
-    ManagerSpawn(#[from] std::io::Error),
-}
+type ManagerTask = tokio::task::JoinHandle<Result<(), crate::manager::ManagerError>>;
 
 struct StartedOverlay {
-    manager_thread: ManagerThread,
+    manager_task: ManagerTask,
     overlay: jfn_cef::WebOverlay,
 }
 
-struct RunningRuntime {
-    resources: StartupResources<InitializedNative>,
-    manager_thread: ManagerThread,
+struct RunningRuntime<'a> {
+    resources: &'a mut StartupResources<InitializedNative>,
+    manager_task: ManagerTask,
     _overlay: jfn_cef::WebOverlay,
 }
-impl RunningRuntime {
+impl RunningRuntime<'_> {
     /// Enable external producers only after all overlay/manager callbacks exist.
     fn start_ingestion(&self, instance: &Instance) -> Result<(), PlaybackStartError> {
         plat().media_session().start(instance);
@@ -815,7 +968,7 @@ impl RunningRuntime {
         Ok(())
     }
 
-    fn run(mut self, instance: &Instance) -> c_int {
+    async fn run(mut self, instance: &Instance) -> c_int {
         let ingestion = if jfn_playback::shutdown::jfn_shutting_down() {
             Ok(())
         } else {
@@ -827,14 +980,13 @@ impl RunningRuntime {
             // through the normal main-loop path instead of abandoning them.
             jfn_playback::jfn_shutdown_initiate();
         }
-        plat().run_main_loop();
+        plat().run_main_loop().await;
         if let Err(e) = crate::window_geometry::controller().persist() {
             tracing::error!(target: "Main", "window geometry not persisted: {e}; the saved geometry stands");
         }
         jfn_config::settings_save();
-        let manager = self
-            .manager_thread
-            .join()
+        let manager = (&mut self.manager_task)
+            .await
             .map_err(|_| RuntimeShutdownError::ManagerJoinFailed)
             .and_then(|r| r.map_err(RuntimeShutdownError::from));
         if let Err(error) = &manager {
@@ -842,7 +994,7 @@ impl RunningRuntime {
         }
         // InitializedCef independently requires confirmed drain; manager failure
         // never becomes permission to shut down still-live browsers.
-        let cleanup = self.resources.cleanup();
+        let cleanup = self.resources.cleanup().await;
         if let Err(error) = &cleanup {
             tracing::error!(target: "Main", "shutdown: {error}");
         }
@@ -913,11 +1065,12 @@ fn boot_mpv_reconcile(hz: f64) -> Result<(), MpvReconcileError> {
     Ok(())
 }
 
-fn start_web_overlay(
+async fn start_web_overlay(
+    rt: &tokio::runtime::Handle,
     rate: Option<jfn_gpu_paint::RefreshRate>,
     cef: &CefInit,
     user_video_bg: u32,
-) -> Result<StartedOverlay, OverlayStartupError> {
+) -> Result<StartedOverlay, jfn_cef::web_overlay::OverlayStartError> {
     // Must run before the browser is created: the pre-loaded page fires its
     // initial theme-color IPC at DOMContentLoaded.
     let titlebar_themed = jfn_config::titlebar_theme_color();
@@ -933,20 +1086,37 @@ fn start_web_overlay(
     }
     jfn_color::theme::jfn_theme_color_set_video_bg(user_video_bg);
 
-    let manager = crate::manager::jfn_manager_prepare()?;
-    let overlay = jfn_cef::WebOverlay::start(
-        &cef.runtime,
-        jfn_cef::WebOverlayConfig {
-            on_event: std::sync::Arc::new(|event| {
-                crate::shell::post(crate::shell::actor::Work::WebEvent(event))
-            }),
-            frame_rate: rate,
-            shared_textures: cef.shared_textures,
-            application_menu: crate::app_menu::cef_menu(),
-        },
-    )?;
-    crate::shell::post(crate::shell::actor::Work::WebAttached(overlay.clone()));
-    let manager_thread = manager.activate(overlay.clone());
+    let manager = crate::manager::jfn_manager_prepare(rt);
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        jfn_cef::WebOverlay::start(
+            &cef.runtime,
+            jfn_cef::WebOverlayConfig {
+                on_event: std::sync::Arc::new(|event| {
+                    crate::shell::post(crate::shell::actor::Work::WebEvent(event))
+                }),
+                frame_rate: rate,
+                shared_textures: cef.shared_textures,
+                application_menu: crate::app_menu::cef_menu(),
+            },
+        )
+        .inspect(|overlay| {
+            crate::shell::post(crate::shell::actor::Work::WebAttached(overlay.clone()));
+        })
+    }));
+    // A manager that is not activated has its task awaited to its end before
+    // this returns or unwinds.
+    let overlay = match started {
+        Ok(Ok(overlay)) => overlay,
+        Ok(Err(error)) => {
+            manager.release().await;
+            return Err(error);
+        }
+        Err(panic) => {
+            manager.release().await;
+            std::panic::resume_unwind(panic)
+        }
+    };
+    let manager_task = manager.activate(overlay.clone());
 
     if let Some(host) = plat().cef_host() {
         host.start_frame_driver(std::sync::Arc::new({
@@ -956,7 +1126,7 @@ fn start_web_overlay(
     }
 
     Ok(StartedOverlay {
-        manager_thread,
+        manager_task,
         overlay,
     })
 }
@@ -1025,12 +1195,41 @@ pub fn jfn_app_main() -> c_int {
         }
     };
 
-    crate::platform_install::install_from_cli(&cli);
+    // The process's one shared runtime: its handle reaches every component
+    // through signatures. The main thread is never one of its workers; it
+    // runs the process on the runtime from here, for the rest of its life.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::error!(target: "Main", "tokio runtime: {e}");
+            return EXIT_FAILURE;
+        }
+    };
+    runtime.block_on(run_process(
+        runtime.handle(),
+        &cli,
+        opts,
+        cef_runtime,
+        metadata,
+    ))
+}
+
+async fn run_process(
+    rt: &tokio::runtime::Handle,
+    cli: &cli::Cli,
+    opts: StartupOptions,
+    cef_runtime: BrowserCef,
+    metadata: ApplicationMetadata,
+) -> c_int {
+    #[cfg(target_os = "linux")]
+    let display = crate::platform_install::install_from_cli(cli, rt).await;
+    #[cfg(not(target_os = "linux"))]
+    crate::platform_install::install_from_cli(cli, rt).await;
 
     let _ = crate::window_geometry::controller();
 
     crate::manager::prepare_shutdown();
-    plat().install_shutdown_handler(jfn_playback::jfn_shutdown_initiate);
+    plat().install_shutdown_handler(rt, jfn_playback::jfn_shutdown_initiate);
 
     let instance = match Instance::for_config_dir(&jfn_paths::config_dir()) {
         Ok(instance) => instance,
@@ -1039,26 +1238,40 @@ pub fn jfn_app_main() -> c_int {
             return EXIT_FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            tracing::error!(target: "Main", "tokio runtime: {e}");
-            return EXIT_FAILURE;
+    // The accept loop lives on the runtime's workers while `run_app` keeps the
+    // main thread in the native loop.
+    match Listener::try_start(&instance, jfn_instance_ipc::jfn::handle).await {
+        Start::Started(_listener) => {
+            #[cfg(target_os = "linux")]
+            let running = run_app(rt, &instance, opts, cef_runtime, metadata, display);
+            #[cfg(not(target_os = "linux"))]
+            let running = run_app(rt, &instance, opts, cef_runtime, metadata);
+            running.await
         }
-    };
-    // The accept loop lives on `runtime`'s workers while `run_app` blocks the
-    // main thread on the native loop, so `runtime` must outlive `run_app`.
-    match runtime.block_on(Listener::try_start(
-        &instance,
-        jfn_instance_ipc::jfn::handle,
-    )) {
-        Start::Started(_listener) => run_app(&instance, opts, cef_runtime, metadata),
-        Start::AlreadyRunning => runtime.block_on(notify_running(&instance)),
+        Start::AlreadyRunning => notify_running(&instance).await,
         Start::Failed(e) => {
             tracing::error!(target: "Main", "could not start instance IPC: {e}");
             EXIT_FAILURE
         }
     }
+}
+
+/// Runs `future` to its end. A panic out of one of its polls comes back as
+/// the `Err` that `catch_unwind` gives, so the caller can still await what
+/// has to happen on the way out before the panic goes on.
+async fn caught<F: Future>(future: F) -> std::thread::Result<F::Output> {
+    use std::task::Poll;
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let polled =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx)));
+        match polled {
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    })
+    .await
 }
 
 async fn notify_running(instance: &Instance) -> c_int {
@@ -1078,11 +1291,17 @@ async fn notify_running(instance: &Instance) -> c_int {
     EXIT_SUCCESS
 }
 
-fn run_app(
+/// Each startup phase below is the body of a scope that owns the resources of
+/// that phase: the body runs under [`caught`] and the owner leaves the scope
+/// through [`StartupResources::leave`], which awaits the teardown on every
+/// path out of the body.
+async fn run_app(
+    rt: &tokio::runtime::Handle,
     instance: &Instance,
     opts: StartupOptions,
     runtime: BrowserCef,
     metadata: ApplicationMetadata,
+    #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
 ) -> c_int {
     let prepared = match jfn_platform_abi::PreparedPlatform::claim(plat()) {
         Ok(prepared) => prepared,
@@ -1091,7 +1310,7 @@ fn run_app(
             return EXIT_FAILURE;
         }
     };
-    let resources = StartupResources {
+    let mut resources = StartupResources {
         services: Services {
             fonts: Some(crate::shell::shell_warm_fonts()),
             cleaned: false,
@@ -1101,7 +1320,32 @@ fn run_app(
         },
         native: NativeOwner(Some(PreparedNative { prepared })),
     };
+    #[cfg(target_os = "linux")]
+    let starting = start_prepared(
+        rt,
+        instance,
+        &opts,
+        runtime,
+        metadata,
+        display,
+        &mut resources,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let starting = start_prepared(rt, instance, &opts, runtime, metadata, &mut resources);
+    let outcome = caught(starting).await;
+    resources.leave(outcome).await
+}
 
+/// Startup while only the prepared platform is held: up to the mpv handle.
+async fn start_prepared(
+    rt: &tokio::runtime::Handle,
+    instance: &Instance,
+    opts: &StartupOptions,
+    runtime: BrowserCef,
+    metadata: ApplicationMetadata,
+    #[cfg(target_os = "linux")] display: jfn_gpu_paint::DisplayServer,
+    resources: &mut StartupResources<PreparedNative>,
+) -> c_int {
     // Boot geometry resolves before the host prepare so its display probes
     // hit the real server, not the mpv proxy the prepare may install.
     let boot = match crate::window_geometry::controller().boot() {
@@ -1118,14 +1362,29 @@ fn run_app(
     };
     let mpv_boot = plat().window_owner().apply_boot_geometry(&boot);
 
-    if let Err(error) = setup_mpv_environment() {
+    // The process's one GPU device, held from here for the life of the app.
+    // It opens before the host prepare so that the GPU instance it creates
+    // exists before anything the prepare installs — see `Surfaces::open`.
+    #[cfg(target_os = "linux")]
+    let opened = jfn_gpu_paint::Surfaces::open(display).await;
+    #[cfg(not(target_os = "linux"))]
+    let opened = jfn_gpu_paint::Surfaces::open().await;
+    let gpu = match opened {
+        Ok(gpu) => Arc::new(gpu),
+        Err(error) => {
+            tracing::error!(target: "Main", "GPU device: {error}");
+            return EXIT_FAILURE;
+        }
+    };
+
+    if let Err(error) = setup_mpv_environment(&gpu).await {
         tracing::error!(target: "Main", "{error}");
         return EXIT_FAILURE;
     }
 
     // Hosts that own their toplevel create it here, before mpv init, so its
     // window ID can be handed to mpv as `wid`.
-    plat().mpv_host().ensure_host_window();
+    plat().mpv_host().ensure_host_window().await;
 
     let mpv_log_level = mpv_log_level_from_filter();
 
@@ -1152,11 +1411,33 @@ fn run_app(
         tracing::error!(target: "Main", "mpv handle init failed");
         return EXIT_FAILURE;
     };
-    let mut resources = resources.with_mpv(mpv);
+    let mut resources = resources.with_mpv(mpv, Arc::clone(&gpu));
     jfn_mpv::api::jfn_mpv_set_volume_scale(jfn_config::volume_scale());
     tracing::info!(target: "Main",
         "[FLOW] mpv handle initialized in {} ms", mpv_started.elapsed().as_millis());
+    let outcome = caught(start_mpv(
+        rt,
+        instance,
+        opts,
+        runtime,
+        metadata,
+        backend_byte,
+        &mut resources,
+    ))
+    .await;
+    resources.leave(outcome).await
+}
 
+/// Startup while mpv is held and the platform is not yet initialized.
+async fn start_mpv(
+    rt: &tokio::runtime::Handle,
+    instance: &Instance,
+    opts: &StartupOptions,
+    runtime: BrowserCef,
+    metadata: ApplicationMetadata,
+    backend_byte: u8,
+    resources: &mut StartupResources<MpvNative>,
+) -> c_int {
     if !jfn_playback::ingest_driver::jfn_playback_observe_mpv_properties(backend_byte) {
         tracing::error!(target: "Main", "observe_mpv_properties failed");
         return EXIT_FAILURE;
@@ -1174,33 +1455,60 @@ fn run_app(
 
     resources.native.get_mut().mpv.window_wake = Some(wake_mpv_on_window_change());
 
-    let boot = BackgroundCapture::Pending;
-
     // Platform init precedes both the shell overlay and `CefInitialize`: the
     // overlay's surface needs the backend's compositor devices, and the
     // connect screen must be on screen while CEF is still starting.
-    let mut resources = match resources.initialize() {
+    let mut resources = match resources.initialize(rt).await {
         Ok(resources) => resources,
         Err(error) => {
             tracing::error!(target: "Main", "{error}");
             return EXIT_FAILURE;
         }
     };
+    let outcome = caught(start_initialized(
+        rt,
+        instance,
+        opts,
+        runtime,
+        metadata,
+        &mut resources,
+    ))
+    .await;
+    resources.leave(outcome).await
+}
+
+/// Startup from the initialized platform on, and the run that follows it.
+async fn start_initialized(
+    rt: &tokio::runtime::Handle,
+    instance: &Instance,
+    opts: &StartupOptions,
+    runtime: BrowserCef,
+    metadata: ApplicationMetadata,
+    resources: &mut StartupResources<InitializedNative>,
+) -> c_int {
+    let boot = BackgroundCapture::Pending;
     let platform = &resources.native.get().platform;
+    let gpu = &resources.native.get().gpu;
     tracing::info!(target: "Main", "Platform init ok");
     jfn_platform_abi::set_about_handler(crate::shell::shell_open_about);
     jfn_platform_abi::set_client_settings_handler(crate::shell::shell_open_client_settings);
-    let shell_readiness =
-        match crate::shell::shell_start(platform, metadata, crate::app_menu::shell_actions()) {
-            Ok((shell, readiness)) => {
-                resources.services.shell = Some(shell);
-                Some(readiness)
-            }
-            Err(error) => {
-                tracing::error!(target: "Main", "shell overlay unavailable: {error}");
-                return EXIT_FAILURE;
-            }
-        };
+    let shell_started = crate::shell::shell_start(
+        platform,
+        Arc::clone(gpu),
+        metadata,
+        crate::app_menu::shell_actions(),
+    )
+    .await;
+    let shell_readiness = match shell_started {
+        Ok((shell, readiness)) => {
+            resources.services.shell = Some(shell);
+            Some(readiness)
+        }
+        Err(error) => {
+            tracing::error!(target: "Main", "shell overlay unavailable: {error}");
+            return EXIT_FAILURE;
+        }
+    };
     // fontdb's directory walk must not run while Chromium is manipulating
     // process file descriptors.
     if let Some(fonts) = resources.services.fonts.take()
@@ -1214,7 +1522,7 @@ fn run_app(
     // allows it, it runs while the core thread builds the VO and its GPU
     // context instead of after.
     let deferred = if plat().cef_init_precedes_mpv_window() {
-        match initialize_cef(runtime, platform, &opts) {
+        match initialize_cef(rt, runtime, platform, gpu, opts) {
             Ok(cef) => {
                 resources.services.cef = Some(cef);
                 None
@@ -1227,7 +1535,7 @@ fn run_app(
     } else {
         Some(runtime)
     };
-    let boot = match wait_for_vo_window(boot) {
+    let boot = match wait_for_vo_window(rt, boot).await {
         Ok(boot) => boot,
         Err(error) => {
             let code = error.exit_code();
@@ -1240,7 +1548,10 @@ fn run_app(
         }
     };
     if let Some(readiness) = shell_readiness {
-        match readiness.wait(platform, std::time::Duration::from_secs(5)) {
+        match readiness
+            .wait(platform, std::time::Duration::from_secs(5))
+            .await
+        {
             Ok(()) => tracing::debug!(target: "Main", "shell renderer ready"),
             Err(error) => {
                 // Product policy: failure of the connect/settings UI is fatal.
@@ -1250,7 +1561,7 @@ fn run_app(
         }
     }
     log_mpv_versions();
-    run_with_cef(boot, deferred, resources, &opts, instance)
+    run_with_cef(rt, boot, deferred, resources, opts, instance).await
 }
 
 // =====================================================================
@@ -1285,9 +1596,11 @@ enum BootEvent {
     Ingest(jfn_playback::ingest_driver::IngestError),
 }
 
-/// Log messages reach tracing, the background-color reply applies the startup
-/// override, every other event reaches the ingest layer.
-fn consume_boot_event(boot: &mut BackgroundCapture, event: jfn_mpv::api::WaitEvent) -> BootEvent {
+/// Handles one mpv event during boot.
+async fn consume_boot_event(
+    boot: &mut BackgroundCapture,
+    event: jfn_mpv::api::WaitEvent,
+) -> BootEvent {
     match event {
         jfn_mpv::api::WaitEvent::None => BootEvent::Idle,
         jfn_mpv::api::WaitEvent::LogMessage(m) => {
@@ -1315,7 +1628,9 @@ fn consume_boot_event(boot: &mut BackgroundCapture, event: jfn_mpv::api::WaitEve
             BootEvent::Consumed
         }
         jfn_mpv::api::WaitEvent::Event(event) => {
-            match jfn_playback::ingest_driver::jfn_playback_ingest_mpv_event_owned(&event, plat()) {
+            let ingested =
+                jfn_playback::ingest_driver::jfn_playback_ingest_mpv_event_owned(&event, plat());
+            match ingested.await {
                 Ok(_) => BootEvent::Consumed,
                 Err(error) => BootEvent::Ingest(error),
             }
@@ -1425,10 +1740,11 @@ extern "C" fn h_theme_set_mpv_bg(hex: *const c_char) {
 }
 
 /// Owns the run_with_cef body — invoked once by `jfn_app_main`.
-fn run_with_cef(
+async fn run_with_cef(
+    rt: &tokio::runtime::Handle,
     boot: ReadyBoot,
     deferred: Option<BrowserCef>,
-    mut resources: StartupResources<InitializedNative>,
+    resources: &mut StartupResources<InitializedNative>,
     opts: &StartupOptions,
     instance: &Instance,
 ) -> c_int {
@@ -1438,8 +1754,8 @@ fn run_with_cef(
     }
     publish_device_profile(mpv_raw);
     if let Some(runtime) = deferred {
-        let platform = &resources.native.get().platform;
-        match initialize_cef(runtime, platform, opts) {
+        let native = resources.native.get();
+        match initialize_cef(rt, runtime, &native.platform, &native.gpu, opts) {
             Ok(cef) => resources.services.cef = Some(cef),
             Err(error) => {
                 tracing::error!(target: "Main", "{error}");
@@ -1452,7 +1768,7 @@ fn run_with_cef(
         tracing::error!(target: "Main", "[FLOW] mpv size reconcile: {e}");
         return EXIT_FAILURE;
     }
-    resources.services.playback = Some(initialize_playback_coordination());
+    resources.services.playback = Some(initialize_playback_coordination(rt));
     // Mode posts made before the coordinator existed were dropped, and no
     // wakeup replays them.
     if let Err(e) = jfn_playback::ingest_driver::jfn_playback_reconcile_window_mode() {
@@ -1464,9 +1780,9 @@ fn run_with_cef(
         return EXIT_FAILURE;
     };
     let StartedOverlay {
-        manager_thread,
+        manager_task,
         overlay,
-    } = match start_web_overlay(rate, cef, boot.user_video_bg) {
+    } = match start_web_overlay(rt, rate, cef, boot.user_video_bg).await {
         Ok(started) => started,
         Err(error) => {
             tracing::error!(target: "Main", "overlay startup: {error}");
@@ -1476,65 +1792,79 @@ fn run_with_cef(
     WEB_OVERLAY.lock().replace(overlay.clone());
     RunningRuntime {
         resources,
-        manager_thread,
+        manager_task,
         _overlay: overlay,
     }
     .run(instance)
+    .await
 }
 
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     #[test]
-    fn fatal_boot_event_is_failure_and_only_requested_cancellation_succeeds() {
+    fn fatal_boot_event_is_failure_and_only_requested_cancellation_succeeds() -> std::io::Result<()>
+    {
         let mut boot = BackgroundCapture::Pending;
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
         assert!(matches!(
-            consume_boot_event(
+            rt.block_on(consume_boot_event(
                 &mut boot,
                 jfn_mpv::api::WaitEvent::Event(jfn_mpv::Event::Shutdown)
-            ),
+            )),
             BootEvent::Fatal
         ));
         assert_eq!(BootError::MpvTerminated.exit_code(), EXIT_FAILURE);
         assert_eq!(BootError::Canceled.exit_code(), EXIT_SUCCESS);
-        assert_eq!(
-            BootError::Wake(std::io::Error::other("injected wake failure")).exit_code(),
-            EXIT_FAILURE
-        );
+        Ok(())
     }
     #[test]
-    fn native_owner_cleanup_runs_exactly_once_after_explicit_teardown() {
+    fn native_owner_cleanup_runs_exactly_once_after_explicit_teardown() -> std::io::Result<()> {
         struct Fake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
         impl NativePhase for Fake {
-            fn cleanup(self) -> Result<(), CleanupErrors> {
+            async fn cleanup(self) -> Result<(), CleanupErrors> {
                 self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
         }
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut owner = NativeOwner(Some(Fake(calls.clone())));
-        assert!(owner.cleanup().is_ok());
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        assert!(rt.block_on(owner.cleanup()).is_ok());
+        assert!(rt.block_on(owner.cleanup()).is_ok());
         drop(owner);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
     }
     #[test]
-    fn native_owner_rolls_back_during_unwind() {
+    fn native_owner_rolls_back_during_unwind() -> std::io::Result<()> {
         struct Fake(std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl NativePhase for Fake {
-            fn cleanup(self) -> Result<(), CleanupErrors> {
+            async fn cleanup(self) -> Result<(), CleanupErrors> {
                 self.0.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
         }
+        async fn injected() {
+            std::panic::resume_unwind(Box::new("injected startup panic"))
+        }
         let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let captured = cleaned.clone();
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
         assert!(
-            std::panic::catch_unwind(|| {
-                let _owner = NativeOwner(Some(Fake(captured)));
-                std::panic::resume_unwind(Box::new("injected startup panic"));
-            })
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(async {
+                    let mut owner = StartupResources {
+                        services: Services::spent(),
+                        native: NativeOwner(Some(Fake(captured))),
+                    };
+                    let outcome = caught(injected()).await;
+                    owner.leave(outcome).await
+                })
+            }))
             .is_err()
         );
         assert!(cleaned.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(())
     }
 }

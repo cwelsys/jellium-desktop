@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use cef::rc::Rc;
 use cef::{ImplTask, Task, ThreadId, WrapTask, wrap_task};
-use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 
 use jfn_gpu_paint::RefreshRate;
@@ -28,7 +27,7 @@ struct Overlay {
     application_menu: Mutex<Option<crate::ApplicationMenu>>,
     session: Arc<crate::runtime::Session>,
     platform: Mutex<Option<jfn_platform_abi::PlatformLease>>,
-    close: Mutex<()>,
+    close: tokio::sync::Mutex<()>,
     window_subscription: Mutex<Option<jfn_platform_abi::WindowSubscription>>,
     /// CEF is the sole strong authority after a creation request is accepted.
     /// Written and read on TID_UI only (`ensure_browser`, `SetRefreshTask`).
@@ -39,7 +38,7 @@ struct Overlay {
     /// The rate the next-created `Inner` is seeded with; `None` leaves CEF's
     /// default. Written and read on TID_UI only (`ensure_browser`,
     /// `SetRefreshTask`).
-    frame_rate: AtomicCell<Option<FrameRate>>,
+    frame_rate: Mutex<Option<FrameRate>>,
 }
 
 #[derive(Clone)]
@@ -100,12 +99,12 @@ impl WebOverlay {
                 application_menu: Mutex::new(Some(config.application_menu)),
                 session: Arc::clone(&runtime.session),
                 platform: Mutex::new(Some(runtime.platform_lease())),
-                close: Mutex::new(()),
+                close: tokio::sync::Mutex::new(()),
                 window_subscription: Mutex::new(None),
                 client: OnceLock::new(),
                 deferred_navigation: DeferredNavigation::new(),
                 paint_mode: PaintMode::new(config.shared_textures),
-                frame_rate: AtomicCell::new(config.frame_rate.map(FrameRate::from)),
+                frame_rate: Mutex::new(config.frame_rate.map(FrameRate::from)),
             }),
         };
 
@@ -174,12 +173,13 @@ impl WebOverlay {
             return Ok(());
         };
         let surface = WebOverlaySurface::allocate(platform)?;
+        let frame_rate = *self.inner.frame_rate.lock();
         let client = Inner::new(
             Arc::clone(&self.inner.session),
             surface,
             Arc::clone(&self.inner.deferred_navigation),
             self.inner.paint_mode,
-            self.inner.frame_rate.load(),
+            frame_rate,
         );
         client.set_name("web");
         client.apply_view_size(size)?;
@@ -203,7 +203,10 @@ impl WebOverlay {
         if !client.create("") {
             return Err(SyncError::Create);
         }
-        client.surface().set_visibility(Visibility::Shown);
+        // TID_UI does nothing further until the Shown commit has landed.
+        client
+            .surface()
+            .set_visibility(&client.session, Visibility::Shown);
         Ok(())
     }
 
@@ -313,9 +316,9 @@ impl WebOverlay {
         });
     }
 
-    /// Posts one TID_UI close and blocks until `OnBeforeClose` has fired.
-    /// Callable from any non-TID_UI thread.
-    pub fn close_blocking(&self) -> Result<(), CloseDeliveryError> {
+    /// Posts one TID_UI close and resolves once `OnBeforeClose` has fired.
+    /// Awaited from a task, never from TID_UI.
+    pub async fn close(&self) -> Result<(), CloseDeliveryError> {
         // Retained overlay handles remain harmless after CefShutdown.
         if self.inner.session.is_drained() {
             return Ok(());
@@ -323,7 +326,7 @@ impl WebOverlay {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // Never wait for another closer: this also keeps a CEF UI caller from
         // blocking the very browser-close task that the other caller awaits.
-        let Some(_closing) = self.inner.close.try_lock() else {
+        let Ok(_closing) = self.inner.close.try_lock() else {
             return Err(CloseDeliveryError::Timeout("concurrent close"));
         };
         if self.inner.session.is_drained() {
@@ -332,36 +335,35 @@ impl WebOverlay {
         if cef::currently_on(ThreadId::UI) != 0 {
             return Err(CloseDeliveryError::WrongThread);
         }
-        self.inner.session.revoke_until(deadline)?;
-        drain_and_release(&self.inner.session, &self.inner.platform, || {
+        self.inner.session.revoke_until(deadline).await?;
+        drain_and_release(&self.inner.session, &self.inner.platform, async {
             crate::ready::stop();
             self.inner.window_subscription.lock().take();
             // This barrier runs after every accepted UI task, including browser
             // creation. Looking up the client before it would miss queued creation.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
-            if crate::ui_task::post_ui(&mut task).is_err() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // The CEF task object stays on this side of the wait.
+            let accepted = {
+                let mut task = DrainBarrierTask::new(self.clone(), Arc::new(Mutex::new(Some(tx))));
+                crate::ui_task::post_ui(&mut task).is_ok()
+            };
+            if !accepted {
                 return Err(CloseDeliveryError::PostRejected);
             }
-            drop(task);
-            let client = rx
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                .map_err(|error| match error {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        CloseDeliveryError::Timeout("drain barrier")
-                    }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        CloseDeliveryError::TaskCanceled
-                    }
-                })?;
+            let client = match self.inner.session.wait_until(deadline, rx).await {
+                None => return Err(CloseDeliveryError::Timeout("drain barrier")),
+                Some(Err(_)) => return Err(CloseDeliveryError::TaskCanceled),
+                Some(Ok(client)) => client,
+            };
             if let Some(client) = client {
-                post_close_and_wait(client, deadline)?;
+                post_close_and_wait(client, deadline).await?;
             }
-            self.inner.session.wait_for_producers(deadline)?;
+            self.inner.session.wait_for_producers(deadline).await?;
             let application_menu = self.inner.application_menu.lock().take();
             drop(application_menu);
             Ok(())
-        })?;
+        })
+        .await?;
         *STARTED.lock() = Weak::new();
         Ok(())
     }
@@ -369,17 +371,19 @@ impl WebOverlay {
 
 /// Release the overlay's creation dependency only after native drain succeeds.
 /// Inert clones can then survive CEF and platform shutdown without pinning them.
-fn drain_and_release<T, E>(
+async fn drain_and_release<T, E>(
     session: &crate::runtime::Session,
     dependency: &Mutex<Option<T>>,
-    close: impl FnOnce() -> Result<(), E>,
+    close: impl Future<Output = Result<(), E>>,
 ) -> Result<(), E> {
-    session.drain(|| {
-        close()?;
-        let released = dependency.lock().take();
-        drop(released);
-        Ok(())
-    })
+    session
+        .drain(async {
+            close.await?;
+            let released = dependency.lock().take();
+            drop(released);
+            Ok(())
+        })
+        .await
 }
 
 /// The exclusive owner of the web overlay's platform handle.
@@ -407,11 +411,21 @@ impl WebOverlaySurface {
         Ok(surface)
     }
 
-    pub(crate) fn set_visibility(&self, visibility: Visibility) -> Visibility {
-        self.platform
+    /// Returns once the commit carrying `visibility` has landed. The caller
+    /// is TID_UI.
+    pub(crate) fn set_visibility(
+        &self,
+        session: &crate::runtime::Session,
+        visibility: Visibility,
+    ) -> Visibility {
+        let commit = self
+            .platform
             .platform()
-            .set_surface_visibility(self.handle, visibility)
-            .acknowledged()
+            .set_surface_visibility(self.handle, visibility);
+        match commit.applied() {
+            Ok(visibility) => visibility,
+            Err(pending) => session.block_on(pending.acknowledged()),
+        }
     }
 
     pub(crate) fn resize(&self, size: SurfaceSize) {
@@ -479,8 +493,14 @@ impl Drop for WebOverlaySurface {
                 &format!("web overlay unstacking: {e}"),
             );
         }
-        if !self.handle.is_none() {
-            self.platform.platform().free_surface(self.handle);
+        if !self.handle.is_none()
+            && let Err(e) = self.platform.platform().free_surface(self.handle)
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("web overlay surface: {e}"),
+            );
         }
     }
 }
@@ -549,7 +569,7 @@ fn probe(overlay: &WebOverlay, cycle: u64, url: &str) {
 /// The in-flight probe, kept alive for the length of the request it made.
 static PROBE: Mutex<Option<crate::server_probe::Probe>> = Mutex::new(None);
 
-type DrainSender = Arc<Mutex<Option<std::sync::mpsc::Sender<Option<Arc<Inner>>>>>>;
+type DrainSender = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Option<Arc<Inner>>>>>>;
 
 wrap_task! {
     struct DrainBarrierTask {
@@ -595,7 +615,7 @@ wrap_task! {
                 return;
             };
             if !overlay.session.is_active() { return; }
-            overlay.frame_rate.store(Some(self.frame_rate));
+            *overlay.frame_rate.lock() = Some(self.frame_rate);
             if let Some(client) = overlay.client.get().and_then(Weak::upgrade)
                 && let Err(e) = client.set_refresh_rate(self.frame_rate)
             {
@@ -615,18 +635,22 @@ mod tests {
 
     #[test]
     fn retained_closed_handle_releases_its_platform_dependency() {
-        let session = crate::runtime::Session::new();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let session = crate::runtime::Session::new(rt.handle());
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);
         let retained_handle = Arc::new(Mutex::new(Some(platform)));
         let closer = Arc::clone(&retained_handle);
         assert!(
-            drain_and_release(&session, &closer, || {
+            rt.block_on(drain_and_release(&session, &closer, async {
                 assert!(observer.upgrade().is_some());
                 assert!(!session.is_drained());
                 Ok::<(), ()>(())
-            })
+            }))
             .is_ok()
         );
         assert!(session.is_drained());
@@ -636,18 +660,29 @@ mod tests {
 
     #[test]
     fn failed_drain_keeps_the_platform_dependency_for_retry() {
-        let session = crate::runtime::Session::new();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let session = crate::runtime::Session::new(rt.handle());
         assert!(session.register_overlay());
         let platform = Arc::new(());
         let observer = Arc::downgrade(&platform);
         let retained_handle = Mutex::new(Some(platform));
         assert_eq!(
-            drain_and_release(&session, &retained_handle, || Err("close rejected")),
+            rt.block_on(drain_and_release(&session, &retained_handle, async {
+                Err("close rejected")
+            })),
             Err("close rejected")
         );
         assert!(!session.is_drained());
         assert!(observer.upgrade().is_some());
-        assert!(drain_and_release(&session, &retained_handle, || Ok::<(), ()>(())).is_ok());
+        assert!(
+            rt.block_on(drain_and_release(&session, &retained_handle, async {
+                Ok::<(), ()>(())
+            }))
+            .is_ok()
+        );
         assert!(observer.upgrade().is_none());
     }
 }

@@ -368,11 +368,11 @@ pub fn macos_wake_main_loop() {
     }
 }
 
-/// Run `f` on a side thread while the main thread pumps CFRunLoop until
+/// Run `work` on a side thread while the main thread pumps CFRunLoop until
 /// it completes. Work that does `DispatchQueue.main.sync` (e.g. mpv's VO
 /// uninit during TerminateDestroy) finishes without deadlocking main.
 pub fn macos_run_blocking(
-    f: Box<dyn FnOnce() + Send>,
+    work: jfn_platform_abi::blocking::Work,
 ) -> Result<(), jfn_platform_abi::BlockingError> {
     extern "C" fn sigalrm_noop(_: std::ffi::c_int) {}
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -386,14 +386,17 @@ pub fn macos_run_blocking(
         }
     }
     let completion = Completion(done.clone());
-    let t = jfn_platform_abi::blocking::spawn_preserving(f, |work| {
+    let t = jfn_platform_abi::blocking::spawn_preserving(work, |work| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
         std::thread::Builder::new()
             .name("jfn-blocking".into())
             .spawn(move || {
                 let _completion = completion;
                 use nix::sys::signal::{SigHandler, Signal, signal};
                 let _ = unsafe { signal(Signal::SIGALRM, SigHandler::Handler(sigalrm_noop)) };
-                work();
+                runtime.block_on(work);
             })
     })?;
     while !done.load(Ordering::Acquire) {
@@ -465,8 +468,8 @@ use crate::compositor::{
 // =====================================================================
 
 use jfn_platform_abi::{
-    IdleInhibitLevel, MenuDelivery, MenuKind, OnText, Scale, SurfaceHandle, SurfaceSize,
-    WindowGeometry, WindowPos,
+    IdleInhibitLevel, LocalBoxFuture, MenuDelivery, MenuKind, OnText, Scale, SurfaceHandle,
+    SurfaceSize, WindowGeometry, WindowPos,
 };
 
 /// MPNowPlaying-backed [`jfn_platform_abi::MediaSink`].
@@ -477,12 +480,16 @@ impl jfn_platform_abi::MediaSink for NowPlayingSink {
         jfn_macos_sink::jfn_macos_sink_start();
     }
 
-    fn stop(&self) {
-        jfn_macos_sink::jfn_macos_sink_stop();
+    fn stop(&self) -> std::thread::Result<()> {
+        jfn_macos_sink::jfn_macos_sink_stop()
     }
 }
 
-pub struct MacosPlatform;
+pub struct MacosPlatform {
+    /// The process's GPU device, handed over by [`Platform::init`]; every
+    /// surface allocated after that presents with it.
+    gpu: std::sync::OnceLock<std::sync::Arc<jfn_gpu_paint::Surfaces>>,
+}
 
 impl Platform for MacosPlatform {
     fn display(&self) -> DisplayBackend {
@@ -497,20 +504,32 @@ impl Platform for MacosPlatform {
         macos_early_init();
     }
 
-    fn init(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
+    fn init<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+        _rt: &'a tokio::runtime::Handle,
+        gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
         mpv: *mut c_void,
-    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
-        macos_init(mpv)
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
+        Box::pin(async move {
+            self.gpu.set(gpu).map_err(|_| {
+                jfn_platform_abi::PlatformInitError::backend(
+                    "macOS GPU device installation",
+                    "already initialized",
+                )
+            })?;
+            macos_init(mpv)
+        })
     }
 
-    fn cleanup(
-        &self,
-        _access: &jfn_platform_abi::LifecycleAccess,
-    ) -> Result<(), jfn_platform_abi::DetachError> {
-        macos_cleanup();
-        Ok(())
+    fn cleanup<'a>(
+        &'a self,
+        _access: &'a jfn_platform_abi::LifecycleAccess,
+    ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::DetachError>> {
+        Box::pin(async {
+            macos_cleanup();
+            Ok(())
+        })
     }
 
     // mpv's window is gone by the time this runs and AppKit owns nothing past
@@ -559,11 +578,18 @@ impl Platform for MacosPlatform {
         initial: Visibility,
         _placement: jfn_platform_abi::SurfacePlacement,
     ) -> SurfaceHandle {
-        SurfaceHandle::from_ptr(macos_alloc_surface(initial))
+        // Surfaces exist from platform init on; before it there is nothing to
+        // present one with.
+        let Some(gpu) = self.gpu.get() else {
+            tracing::error!(target: "Platform", "surface allocated before platform init");
+            return SurfaceHandle::NONE;
+        };
+        SurfaceHandle::from_ptr(macos_alloc_surface(initial, std::sync::Arc::clone(gpu)))
     }
 
-    fn free_surface(&self, s: SurfaceHandle) {
+    fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         macos_free_surface(s.as_ptr());
+        Ok(())
     }
 
     fn surface_present<'a>(
@@ -689,8 +715,9 @@ impl Platform for MacosPlatform {
         macos_pump();
     }
 
-    fn run_main_loop(&self) {
-        macos_run_main_loop();
+    // main stays in `[NSApp run]`, the AppKit loop, until it is stopped
+    fn run_main_loop(&self) -> LocalBoxFuture<'_, ()> {
+        Box::pin(async { macos_run_main_loop() })
     }
 
     fn wake_main_loop(&self) {
@@ -727,12 +754,14 @@ impl Platform for MacosPlatform {
 
     fn run_blocking(
         &self,
-        f: Box<dyn FnOnce() + Send>,
-    ) -> Result<(), jfn_platform_abi::BlockingError> {
-        macos_run_blocking(f)
+        work: jfn_platform_abi::blocking::Work,
+    ) -> LocalBoxFuture<'_, Result<(), jfn_platform_abi::BlockingError>> {
+        Box::pin(async move { macos_run_blocking(work) })
     }
 }
 
 pub fn make_macos_platform() -> Box<dyn Platform> {
-    Box::new(MacosPlatform)
+    Box::new(MacosPlatform {
+        gpu: std::sync::OnceLock::new(),
+    })
 }

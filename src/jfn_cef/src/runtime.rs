@@ -224,8 +224,15 @@ struct DispatchState {
 }
 pub(crate) struct Session {
     dispatch_state: parking_lot::Mutex<DispatchState>,
-    idle: parking_lot::Condvar,
-    producers: parking_lot::Mutex<Vec<crossbeam_channel::Receiver<std::convert::Infallible>>>,
+    /// Notified when the last issued permit is returned.
+    idle: tokio::sync::Notify,
+    /// Each producer owns the receiving half; dropping it closes the sender
+    /// kept here.
+    producers:
+        parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>>>,
+    /// The shared runtime. CEF's UI thread blocks on it, at the edge of
+    /// CEF's own loop, for the acknowledgement of a commit it issued.
+    rt: tokio::runtime::Handle,
 }
 /// Native work holds a count, never the lifecycle mutex. Synchronous callbacks
 /// and work on other threads can enter independently until revocation.
@@ -235,45 +242,54 @@ impl Drop for DispatchPermit<'_> {
         let mut state = self.0.dispatch_state.lock();
         state.in_flight -= 1;
         if state.in_flight == 0 {
-            self.0.idle.notify_all();
+            self.0.idle.notify_waiters();
         }
     }
 }
 impl Session {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(rt: &tokio::runtime::Handle) -> Self {
         Self {
             producers: parking_lot::Mutex::new(Vec::new()),
             dispatch_state: parking_lot::Mutex::new(DispatchState {
                 phase: SessionState::Active { overlay: false },
                 in_flight: 0,
             }),
-            idle: parking_lot::Condvar::new(),
+            idle: tokio::sync::Notify::new(),
+            rt: rt.clone(),
         }
+    }
+    /// Blocks the calling thread on `wait`: the interop edge of CEF's message
+    /// loop.
+    pub(crate) fn block_on<F: Future>(&self, wait: F) -> F::Output {
+        self.rt.block_on(wait)
+    }
+    /// Awaits `wait` until `deadline`; `None` when the deadline passes
+    /// first. A `wait` that is already complete is reported even when the
+    /// deadline has passed.
+    pub(crate) async fn wait_until<F: Future>(
+        &self,
+        deadline: std::time::Instant,
+        wait: F,
+    ) -> Option<F::Output> {
+        let deadline = tokio::time::Instant::from_std(deadline);
+        tokio::time::timeout_at(deadline, wait).await.ok()
     }
     pub(crate) fn track_producer(
         &self,
-        owner: crossbeam_channel::Receiver<std::convert::Infallible>,
+        owner: tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>,
     ) {
         let mut producers = self.producers.lock();
-        producers.retain(|owner| {
-            !matches!(
-                owner.try_recv(),
-                Err(crossbeam_channel::TryRecvError::Disconnected)
-            )
-        });
+        producers.retain(|owner| !owner.is_closed());
         producers.push(owner);
     }
-    pub(crate) fn wait_for_producers(
+    pub(crate) async fn wait_for_producers(
         &self,
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
-        for owner in self.producers.lock().iter() {
-            match owner.recv_deadline(deadline) {
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
-                }
-                Ok(never) => match never {},
+        let producers = self.producers.lock().clone();
+        for owner in &producers {
+            if self.wait_until(deadline, owner.closed()).await.is_none() {
+                return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
             }
         }
         Ok(())
@@ -299,9 +315,14 @@ impl Session {
         let _permit = self.acquire()?;
         Some(work())
     }
-    pub(crate) fn drain<E>(&self, close: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    /// Revokes admission, then awaits `close`. `close` is first polled here, so
+    /// it starts only after admission is revoked.
+    pub(crate) async fn drain<E>(
+        &self,
+        close: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         self.revoke();
-        close()?;
+        close.await?;
         self.dispatch_state.lock().phase = SessionState::Drained;
         Ok(())
     }
@@ -315,18 +336,27 @@ impl Session {
         };
     }
     /// Stop admission immediately, then wait for the permits already issued.
-    pub(crate) fn revoke_until(
+    pub(crate) async fn revoke_until(
         &self,
         deadline: std::time::Instant,
     ) -> Result<(), crate::CloseDeliveryError> {
         self.revoke();
-        let mut state = self.dispatch_state.lock();
-        while state.in_flight != 0 {
-            if self.idle.wait_until(&mut state, deadline).timed_out() && state.in_flight != 0 {
-                return Err(crate::CloseDeliveryError::Timeout("producer dispatch"));
+        let idle = async {
+            loop {
+                // Registered before the count is read, so a permit returned
+                // in between still wakes this wait.
+                let mut notified = std::pin::pin!(self.idle.notified());
+                notified.as_mut().enable();
+                let in_flight = self.dispatch_state.lock().in_flight;
+                if in_flight == 0 {
+                    return;
+                }
+                notified.await;
             }
-        }
-        Ok(())
+        };
+        self.wait_until(deadline, idle)
+            .await
+            .ok_or(crate::CloseDeliveryError::Timeout("producer dispatch"))
     }
     pub(crate) fn is_active(&self) -> bool {
         matches!(
@@ -382,38 +412,41 @@ impl BrowserCef {
         self.loaded.version()
     }
 
-    /// Borrows the platform, so failure leaves cleanup ownership with the caller.
-    ///
-    /// Native startup pins a platform lease before its first mutation. A reported
-    /// failure releases that lease after rollback; unwinding retains it until exit.
+    /// Borrows the platform, so on failure the caller still owns its cleanup. A
+    /// platform lease is held throughout; an unwind out of native startup keeps
+    /// it until exit.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
+        gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
+        rt: &tokio::runtime::Handle,
         options: InitOptions,
     ) -> Result<InitializedCef, InitError> {
-        // The guard pins platform dependencies if native startup unwinds before
-        // it can report whether initialization or rollback completed.
+        let session = Session::new(rt);
+        // Keeps the lease if native startup unwinds.
         let mut pin = InitializationPin(Some(platform.lease()));
-        let result = crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), &options);
+        let result =
+            crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), gpu, &options);
         let lease = pin.0.take().ok_or(InitError::Native)?;
         result?;
         Ok(InitializedCef {
             _loaded: self.loaded,
             platform: lease,
             shutdown_complete: false,
-            session: std::sync::Arc::new(Session::new()),
+            session: std::sync::Arc::new(session),
         })
     }
 }
 
 impl InitializedCef {
     /// Retains ownership on failure so the caller can retry browser drain.
-    pub fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
+    pub async fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
         if self.shutdown_complete {
             return Ok(());
         }
         self.session
             .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await
             .map_err(|_| ShutdownError)?;
         crate::ready::stop();
         if !self.session.is_drained() {
@@ -452,7 +485,16 @@ impl Drop for InitializedCef {
 #[allow(clippy::unwrap_used)] // Test assertions and bounded synchronization.
 mod tests {
     use super::Session;
-    use std::sync::{Arc, mpsc::channel};
+    use std::sync::Arc;
+    use tokio::sync::oneshot::channel;
+
+    /// Multi-thread, as the process's shared runtime is.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
 
     #[test]
     fn debugging_port_obeys_cef_settings_range() {
@@ -467,16 +509,20 @@ mod tests {
 
     #[test]
     fn failed_close_revokes_dispatch_without_confirming_drain() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert_eq!(
-            session.drain(|| Err::<(), _>("close rejected")),
+            rt.block_on(session.drain(async { Err::<(), _>("close rejected") })),
             Err("close rejected")
         );
         assert!(!session.is_active());
         assert!(session.dispatch(|| ()).is_none());
         assert!(!session.is_drained());
-        assert_eq!(session.drain(|| Ok::<(), &str>(())), Ok(()));
+        assert_eq!(
+            rt.block_on(session.drain(async { Ok::<(), &str>(()) })),
+            Ok(())
+        );
         assert!(session.is_drained());
     }
 
@@ -503,7 +549,8 @@ mod tests {
 
     #[test]
     fn native_dispatch_allows_reentry_and_other_threads_without_holding_a_lock() {
-        let session = Arc::new(Session::new());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         session.dispatch(|| {
             assert_eq!(session.dispatch(|| 7), Some(7));
             let other = Arc::clone(&session);
@@ -519,66 +566,77 @@ mod tests {
 
     #[test]
     fn unwinding_native_dispatch_releases_its_permit() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.dispatch(|| std::panic::resume_unwind(Box::new("injected")));
         }));
         assert!(result.is_err());
         assert_eq!(session.dispatch_state.lock().in_flight, 0);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        assert!(
+            rt.block_on(session.revoke_until(std::time::Instant::now()))
+                .is_ok()
+        );
     }
 
     #[test]
     fn blocked_native_dispatch_has_a_bounded_revocation_wait() {
-        let session = Arc::new(Session::new());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
-        let worker = Arc::clone(&session);
-        let result = std::thread::spawn(move || worker.revoke_until(std::time::Instant::now()))
-            .join()
-            .unwrap();
+        let result = rt.block_on(session.revoke_until(std::time::Instant::now()));
         assert_eq!(
             result,
             Err(crate::CloseDeliveryError::Timeout("producer dispatch"))
         );
         assert!(!session.is_active());
         drop(gate);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        assert!(
+            rt.block_on(session.revoke_until(std::time::Instant::now()))
+                .is_ok()
+        );
     }
 
     #[test]
     fn producer_ownership_must_be_released_before_drain_confirmation() {
-        let session = Session::new();
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
+        let (disconnected, owner) =
+            tokio::sync::mpsc::unbounded_channel::<std::convert::Infallible>();
         session.track_producer(disconnected);
         session.revoke();
         assert_eq!(
-            session.wait_for_producers(std::time::Instant::now()),
+            rt.block_on(session.wait_for_producers(std::time::Instant::now())),
             Err(crate::CloseDeliveryError::Timeout("probe owner release"))
         );
         drop(owner);
         assert!(
-            session
-                .wait_for_producers(std::time::Instant::now())
+            rt.block_on(session.wait_for_producers(std::time::Instant::now()))
                 .is_ok()
         );
     }
 
     #[test]
     fn registration_is_exclusive_and_cannot_restart_a_closed_session() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert!(!session.register_overlay());
         session.revoke();
         assert!(!session.register_overlay());
-        assert!(session.drain(|| Ok::<_, ()>(())).is_ok());
+        assert!(
+            rt.block_on(session.drain(async { Ok::<_, ()>(()) }))
+                .is_ok()
+        );
         assert!(session.is_drained());
         assert!(!session.register_overlay());
     }
 
     #[test]
     fn rollback_without_an_overlay_requires_no_browser_drain() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         session.revoke();
         assert!(session.is_drained());
         let mut called = false;
@@ -588,23 +646,25 @@ mod tests {
 
     #[test]
     fn revocation_serializes_with_an_inflight_producer() {
-        let session = Arc::new(Session::new());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         let dispatch = session.acquire().unwrap();
         let worker_session = Arc::clone(&session);
         let (started_tx, started_rx) = channel();
-        let (done_tx, done_rx) = channel();
-        let worker = std::thread::spawn(move || {
+        let (done_tx, mut done_rx) = channel();
+        let worker = rt.spawn(async move {
             started_tx.send(()).unwrap();
             worker_session
                 .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(1))
+                .await
                 .unwrap();
             done_tx.send(()).unwrap();
         });
-        started_rx.recv().unwrap();
+        rt.block_on(started_rx).unwrap();
         assert!(done_rx.try_recv().is_err());
         drop(dispatch);
-        done_rx.recv().unwrap();
-        worker.join().unwrap();
+        rt.block_on(&mut done_rx).unwrap();
+        rt.block_on(worker).unwrap();
         assert!(session.dispatch(|| ()).is_none());
     }
 }

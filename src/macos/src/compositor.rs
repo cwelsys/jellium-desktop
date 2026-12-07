@@ -1,30 +1,25 @@
 //! `CAMetalLayer`-based per-surface compositor.
 //!
-//! All AppKit operations must run on the main thread; if Browsers calls
-//! alloc/free/apply-stack/resize/set-visibility off-main we `dispatch_sync` (or
-//! `dispatch_async` for fire-and-forget) onto the main queue. On this platform
-//! CEF's UI thread *is* the app main thread (CEF runs under an external message
-//! pump serviced from the main `CFRunLoop`), so alloc, free, stack and
-//! present all run there and the `run_on_main_*` helpers take their inline
-//! fast path; `surface_resize` / `set_surface_visibility` are the two entry
-//! points that genuinely arrive from other threads.
+//! AppKit operations run on the main thread. On this platform CEF's UI thread
+//! is the app main thread, so alloc, free, stack and present already run there.
+//! `surface_resize` and `set_surface_visibility` arrive from other threads and
+//! are dispatched onto the main queue.
 //!
-//! Pixels go through `jfn-gpu-paint`, which owns the device and the layer's
-//! swapchain. The one rule that adds: configuring a surface *is* a
-//! `CAMetalLayer` mutation, so it only ever happens inside a main-thread
-//! closure — surface construction and `Surface::resize`, never a present.
+//! Pixels go through `jfn-gpu-paint`. Configuring a surface mutates the
+//! `CAMetalLayer`, so it happens only inside a main-thread closure: at surface
+//! construction and in `Surface::resize`, never in a present.
 //!
-//! Per-surface state is owned by `Box<Surface>`. The opaque pointer
-//! returned from `macos_alloc_surface` is `Box::into_raw`; `macos_free_surface`
-//! reconstitutes via `Box::from_raw` after detaching the AppKit subview. Every
-//! entry point resolves its pointer through the registry's live set before
-//! dereferencing it, because deferred work reached through `run_on_main_async`
-//! may not run until after a free.
+//! Per-surface state is a `Box<Surface>` whose raw pointer
+//! `macos_alloc_surface` returns and `macos_free_surface` frees. Every entry
+//! point resolves its pointer through the registry's live set before
+//! dereferencing it, because work deferred through `run_on_main_async` may run
+//! after a free.
 
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::ptr;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::rc::Retained;
@@ -55,9 +50,11 @@ struct Surface {
     /// `CAMetalLayer` the painter presents into. Owned by `view`'s layer
     /// property; non-retained here.
     layer: *mut AnyObject,
+    /// The process's GPU device, which the painter is built on.
+    gpu: Arc<Surfaces>,
     /// `None` until the first present builds it, and again once it is torn
     /// down. Never built for an external surface.
-    painter: Mutex<Option<Painter<'static>>>,
+    painter: Mutex<Option<Painter>>,
     /// Set by [`macos_surface_window_target`]: the caller presents to this
     /// surface's layer itself, so no painter is ever built for it and every
     /// frame handed here is dropped.
@@ -70,10 +67,11 @@ unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
-    fn new() -> Self {
+    fn new(gpu: Arc<Surfaces>) -> Self {
         Self {
             view: ptr::null_mut(),
             layer: ptr::null_mut(),
+            gpu,
             painter: Mutex::new(None),
             external: AtomicBool::new(false),
         }
@@ -133,15 +131,6 @@ impl jfn_platform_abi::ResizeGate for MacosResizeGate {
     fn set_expected(&self, size: jfn_platform_abi::PhysicalSize) {
         G_GATE.lock().set_expected((size.w, size.h));
     }
-}
-
-// =====================================================================
-// The process's GPU device. Lazy-init on first alloc_surface, on the calling
-// thread, before the main-thread bounce.
-// =====================================================================
-
-fn gpu() -> Option<&'static Surfaces> {
-    Surfaces::init(None)
 }
 
 // =====================================================================
@@ -214,15 +203,15 @@ unsafe fn create_content_layer(
 // Vtable-exposed compositor functions
 // =====================================================================
 
-pub fn macos_alloc_surface(initial: Visibility) -> *mut c_void {
+/// `gpu` is the process's GPU device; the surface's painter is built on it.
+pub fn macos_alloc_surface(initial: Visibility, gpu: Arc<Surfaces>) -> *mut c_void {
     // Allocate the Surface up front; the AppKit setup happens on the
     // main thread but writes into this stable heap address.
-    let surf_ptr = Box::into_raw(Box::new(Surface::new()));
-    // Register next to the `Box::into_raw` that mints the pointer and before
-    // the bounce, so it is live for exactly as long as the handle is public.
-    // `register`, not `add_live`: this platform derives its main surface from
-    // `stack.first()`, and seeding `main` here would change is-main — and with
-    // it transition gating — before the first stack apply.
+    let surf_ptr = Box::into_raw(Box::new(Surface::new(gpu)));
+    // Register before the bounce, so the pointer is live for as long as the
+    // handle is public. `register`, not `add_live`: this platform derives its
+    // main surface from `stack.first()`, and seeding `main` here would change
+    // is-main before the first stack apply.
     G_SURFACE_STACK.lock().register(SurfacePtr(surf_ptr));
 
     let s_addr = surf_ptr as usize;
@@ -313,17 +302,15 @@ pub fn macos_surface_present_software(
     )
 }
 
-/// Present inline, on whatever thread CEF called us on — which on this
-/// platform is the main thread, because that is where CEF's UI thread is.
+/// Presents inline on the calling thread, which is the main thread: CEF's UI
+/// thread runs there on this platform.
 ///
-/// Configures nothing: under `ConfigureSite::Owner` the extent is whatever
-/// `macos_surface_resize` last set from its main-thread closure. The painter
-/// lock is held for the present alone and released before re-entering the
-/// registry locks, which is the lock order every other entry point follows.
+/// Configures nothing: the extent is whatever `macos_surface_resize` last set.
+/// The painter lock is released before the registry locks are taken again.
 fn present_frame(
     s: *mut c_void,
     size: FrameSize,
-    present: impl FnOnce(&mut Painter<'static>) -> Result<Presented, PresentFailed>,
+    present: impl FnOnce(&mut Painter) -> Result<Presented, PresentFailed>,
 ) -> Option<Presented> {
     if s.is_null() {
         return None;
@@ -331,8 +318,8 @@ fn present_frame(
     warn_once_if_off_main();
     let s_ptr = s as *mut Surface;
 
-    // is-cef-main = bottom-of-stack check, plus the liveness resolve every
-    // entry point does — the same lock acquisition doing one more thing.
+    // One lock acquisition resolves liveness and whether this is the bottom of
+    // the stack.
     let is_main = {
         let stack = G_SURFACE_STACK.lock();
         if !stack.live().contains(&SurfacePtr(s_ptr)) {
@@ -358,8 +345,8 @@ fn present_frame(
         match painter.as_mut() {
             Some(painter) => match present(painter) {
                 Ok(_presented) => {}
-                // The frame never entered the commit stream; CEF owes the
-                // successor, which is what a `None` return asks it for.
+                // The frame never entered the commit stream; `None` asks CEF
+                // for its successor.
                 Err(PresentFailed::Deferred(_) | PresentFailed::Import | PresentFailed::Kind) => {
                     return None;
                 }
@@ -392,10 +379,12 @@ fn warn_once_if_off_main() {
 
 /// Builds the surface's swapchain on its `CAMetalLayer`. Runs on the layer's
 /// owner thread — the same main thread every present arrives on.
-fn build_painter(surf: &Surface, size: FrameSize) -> Option<Painter<'static>> {
-    let gpu = gpu()?;
+fn build_painter(surf: &Surface, size: FrameSize) -> Option<Painter> {
     let layer = NonNull::new(surf.layer.cast::<c_void>())?;
-    match gpu.new_surface(WindowTarget::CoreAnimationLayer { layer }, size) {
+    match surf
+        .gpu
+        .new_surface(WindowTarget::CoreAnimationLayer { layer }, size)
+    {
         Ok(painter) => Some(painter),
         Err(e) => {
             tracing::error!("[GPU] surface creation failed: {e}");

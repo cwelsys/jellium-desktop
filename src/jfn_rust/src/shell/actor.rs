@@ -5,7 +5,6 @@
 //! process talks to the overlay by posting [`Work`].
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,6 +28,9 @@ use crate::shell::modal::{Identity, Stack, Transition};
 use crate::shell::paint::Painter;
 use crate::shell::state::{self, ChromeInputs};
 use crate::shell::theme::Theme;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 /// How long the actor waits for a surface target before giving up: the
 /// backend creates the window on its own thread, moments after `alloc_surface`.
@@ -135,8 +137,8 @@ impl Deadline {
 /// The actor's channel, built before its thread exists. Work posted into it
 /// waits in the queue the thread takes at spawn rather than being dropped.
 pub struct Channel {
-    tx: Sender<Work>,
-    rx: parking_lot::Mutex<Option<Receiver<Work>>>,
+    tx: UnboundedSender<Work>,
+    rx: parking_lot::Mutex<Option<UnboundedReceiver<Work>>>,
 }
 
 impl Default for Channel {
@@ -147,7 +149,7 @@ impl Default for Channel {
 
 impl Channel {
     pub fn new() -> Channel {
-        let (tx, rx) = channel();
+        let (tx, rx) = unbounded_channel();
         Channel {
             tx,
             rx: parking_lot::Mutex::new(Some(rx)),
@@ -158,18 +160,20 @@ impl Channel {
         drop(self.tx.send(work));
     }
 
-    fn sender(&self) -> Sender<Work> {
+    fn sender(&self) -> UnboundedSender<Work> {
         self.tx.clone()
     }
 
-    fn take_receiver(&self) -> Option<Receiver<Work>> {
+    fn take_receiver(&self) -> Option<UnboundedReceiver<Work>> {
         self.rx.lock().take()
     }
 }
 
 pub struct Actor {
-    tx: Sender<Work>,
+    tx: UnboundedSender<Work>,
     thread: JoinHandle<()>,
+    /// Closes when the render thread's closure has ended, by return or unwind.
+    exited: oneshot::Receiver<()>,
 }
 
 impl Actor {
@@ -178,18 +182,17 @@ impl Actor {
     ///
     /// One pass, in order:
     ///   1. drain every queued [`Work`], blocking only when the queue is empty
-    ///      and no deadline is due, so a pointer stream faster than the refresh
-    ///      rate collapses into one pass instead of backing up;
+    ///      and no deadline is due;
     ///   2. build the `UserInterface` from the model;
-    ///   3. `update` it with the drained events followed by
-    ///      `Event::Window(window::Event::RedrawRequested(Instant::now()))` —
-    ///      the event widgets commit hover, press, focus and caret state on;
+    ///   3. `update` it with the drained events followed by a
+    ///      `RedrawRequested`, on which widgets commit hover, press, focus and
+    ///      caret state;
     ///   4. apply every produced message, and every event `update` reported
     ///      ignored, to the model;
     ///   5. if that changed the model, or `update` returned `State::Outdated`,
     ///      begin the next pass immediately and draw nothing this one;
-    ///   6. otherwise acquire a frame, draw into it and present it. Hidden, and
-    ///      on a swapchain that had no frame to give, the pass draws nothing.
+    ///   6. otherwise acquire a frame, draw into it and present it. A hidden
+    ///      overlay, or a swapchain with no frame to give, draws nothing.
     ///
     /// A pass that changed the model re-applies focus to
     /// [`Connect::focus_target`] before drawing, so the URL field keeps its
@@ -201,23 +204,33 @@ impl Actor {
     pub fn spawn(
         surface: SurfaceHandle,
         channel: &Channel,
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
         platform: jfn_platform_abi::PlatformLease,
-        on_ready: std::sync::mpsc::SyncSender<Result<(), LoopStartError>>,
+        on_ready: oneshot::Sender<Result<(), LoopStartError>>,
     ) -> Result<Actor, crate::shell::StartError> {
-        let rx = channel
+        let mut rx = channel
             .take_receiver()
             .ok_or(crate::shell::StartError::ReceiverUnavailable)?;
         let tx = channel.sender();
         let wake_tx = channel.sender();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (exit, exited) = oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("jfn-shell".to_owned())
             .spawn(move || {
+                // Dropped last, after the lease and the runtime.
+                let _exit = exit;
                 let _platform = platform;
-                run(surface, &rx, &wake_tx, metadata, actions, on_ready);
+                let runtime = runtime;
+                runtime.block_on(run(
+                    surface, &gpu, &mut rx, &wake_tx, metadata, actions, on_ready,
+                ));
             })?;
-        Ok(Actor { tx, thread })
+        Ok(Actor { tx, thread, exited })
     }
 
     pub fn post(&self, work: Work) {
@@ -225,9 +238,9 @@ impl Actor {
     }
 
     /// Requests shutdown and confirms termination, including TLS destructors.
-    pub fn join(self) -> JoinOutcome {
+    pub async fn join(self) -> JoinOutcome {
         drop(self.tx.send(Work::Shutdown));
-        join_bounded(self.thread, SHUTDOWN_TIMEOUT)
+        join_bounded(self.thread, self.exited, SHUTDOWN_TIMEOUT).await
     }
 }
 
@@ -245,23 +258,21 @@ impl JoinOutcome {
     }
 }
 
-fn join_bounded(thread: JoinHandle<()>, timeout: Duration) -> JoinOutcome {
-    let (tx, rx) = channel();
-    if std::thread::Builder::new()
-        .name("jfn-shell-join".to_owned())
-        .spawn(move || {
-            let result = if thread.join().is_ok() {
-                JoinOutcome::Terminated
-            } else {
-                JoinOutcome::Panicked
-            };
-            tx.send(result).unwrap_or_default();
-        })
-        .is_err()
-    {
-        return JoinOutcome::JoinerUnavailable;
+/// `exited` resolves, by value or by closing, once the thread's closure has
+/// ended; the join that follows only covers the thread's own epilogue.
+async fn join_bounded(
+    thread: JoinHandle<()>,
+    exited: oneshot::Receiver<()>,
+    timeout: Duration,
+) -> JoinOutcome {
+    if tokio::time::timeout(timeout, exited).await.is_err() {
+        return JoinOutcome::TimedOut;
     }
-    rx.recv_timeout(timeout).unwrap_or(JoinOutcome::TimedOut)
+    if thread.join().is_ok() {
+        JoinOutcome::Terminated
+    } else {
+        JoinOutcome::Panicked
+    }
 }
 
 /// A key ignored by the focused widget that the modal layer handles.
@@ -519,7 +530,7 @@ struct Updated {
 struct Loop {
     actions: crate::shell::ApplicationActions,
     surface: SurfaceHandle,
-    wake_tx: Sender<Work>,
+    wake_tx: UnboundedSender<Work>,
     painter: Painter,
     model: Model,
     cache: user_interface::Cache,
@@ -546,16 +557,19 @@ struct Loop {
     hidden_since_present: bool,
 }
 
-fn run(
+/// The render thread's body, run to completion on that thread's private
+/// runtime: every wait of the loop is an await here.
+async fn run(
     surface: SurfaceHandle,
-    rx: &Receiver<Work>,
-    wake_tx: &Sender<Work>,
+    gpu: &Arc<jfn_gpu_paint::Surfaces>,
+    rx: &mut UnboundedReceiver<Work>,
+    wake_tx: &UnboundedSender<Work>,
     metadata: crate::shell::metadata::ApplicationMetadata,
     actions: crate::shell::ApplicationActions,
-    on_ready: std::sync::mpsc::SyncSender<Result<(), LoopStartError>>,
+    on_ready: oneshot::Sender<Result<(), LoopStartError>>,
 ) {
     let mut pending = Vec::new();
-    let target = match wait_for_target(surface, rx, wake_tx, &mut pending) {
+    let target = match wait_for_target(surface, rx, wake_tx, &mut pending).await {
         Ok(target) => target,
         Err(error) => {
             crate::shell::publish_no_overlay();
@@ -563,7 +577,7 @@ fn run(
             return;
         }
     };
-    let mut state = match Loop::start(surface, wake_tx, target, metadata, actions) {
+    let mut state = match Loop::start(surface, gpu, wake_tx, target, metadata, actions).await {
         Ok(state) => state,
         Err(error) => {
             drop(on_ready.send(Err(error)));
@@ -574,7 +588,7 @@ fn run(
     drop(on_ready.send(Ok(())));
     state.batch = pending;
     state.immediate = true;
-    state.run(rx);
+    state.run(rx).await;
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -593,8 +607,6 @@ pub enum TargetWaitError {
 pub enum LoopStartError {
     #[error("window target: {0}")]
     NoTarget(#[source] TargetWaitError),
-    #[error("GPU device unavailable")]
-    NoGpu,
     #[error("platform unavailable")]
     NoPlatform,
     #[error("window extent: {0}")]
@@ -607,14 +619,14 @@ pub enum LoopStartError {
 
 impl Loop {
     /// Brings the swapchain up at the window's current extent.
-    fn start(
+    async fn start(
         surface: SurfaceHandle,
-        wake_tx: &Sender<Work>,
+        gpu: &Arc<jfn_gpu_paint::Surfaces>,
+        wake_tx: &UnboundedSender<Work>,
         target: jfn_gpu_paint::WindowTarget,
         metadata: crate::shell::metadata::ApplicationMetadata,
         actions: crate::shell::ApplicationActions,
     ) -> Result<Loop, LoopStartError> {
-        let gpu = jfn_gpu_paint::surfaces().ok_or(LoopStartError::NoGpu)?;
         let (extent, web_top, basis) = initial_window()?;
         let wake = {
             let tx = wake_tx.clone();
@@ -645,7 +657,7 @@ impl Loop {
             move || wake()
         });
         publish(&model);
-        apply_visibility(surface, &model);
+        apply_visibility(surface, &model).await;
         Ok(Loop {
             actions,
             surface,
@@ -673,9 +685,9 @@ impl Loop {
         })
     }
 
-    fn run(mut self, rx: &Receiver<Work>) {
+    async fn run(mut self, rx: &mut UnboundedReceiver<Work>) {
         loop {
-            if !self.immediate && self.wait(rx) == Flow::Stop {
+            if !self.immediate && self.wait(rx).await == Flow::Stop {
                 break;
             }
             self.pending = Deadline::none();
@@ -686,28 +698,28 @@ impl Loop {
             if self.absorb_batch() == Flow::Stop {
                 break;
             }
-            self.pass();
+            self.pass().await;
         }
     }
 
-    /// Blocks until work arrives or the nearest deadline is due. A deadline
+    /// Waits until work arrives or the nearest deadline is due. A deadline
     /// already in the past yields one immediate pass rather than a
     /// zero-length wait the loop would spin on.
-    fn wait(&mut self, rx: &Receiver<Work>) -> Flow {
+    async fn wait(&mut self, rx: &mut UnboundedReceiver<Work>) -> Flow {
         let deadline = self.pending.merge(self.model.deadline());
         let now = Instant::now();
         if deadline.elapsed(now) {
             return Flow::Continue;
         }
         let blocked = match deadline.wait_for(now) {
-            Some(timeout) => match rx.recv_timeout(timeout) {
-                Ok(work) => Some(work),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
+            Some(timeout) => match tokio::time::timeout(timeout, rx.recv()).await {
+                Ok(Some(work)) => Some(work),
+                Err(_elapsed) => None,
+                Ok(None) => return Flow::Stop,
             },
-            None => match rx.recv() {
-                Ok(work) => Some(work),
-                Err(_) => return Flow::Stop,
+            None => match rx.recv().await {
+                Some(work) => Some(work),
+                None => return Flow::Stop,
             },
         };
         self.batch.extend(blocked);
@@ -716,7 +728,7 @@ impl Loop {
 
     /// Takes the whole queue, so a pointer stream faster than the refresh
     /// rate collapses into one pass instead of backing up.
-    fn drain(&mut self, rx: &Receiver<Work>) -> Flow {
+    fn drain(&mut self, rx: &mut UnboundedReceiver<Work>) -> Flow {
         loop {
             match rx.try_recv() {
                 Ok(work) => self.batch.push(work),
@@ -820,7 +832,7 @@ impl Loop {
     /// One pass: rebuild the tree, update it with the drained events, and
     /// either draw the settled result or fold the changes back into the model
     /// for an immediate next pass.
-    fn pass(&mut self) {
+    async fn pass(&mut self) {
         self.model.transition(Transition::Tick(Instant::now()));
         // Derive the modal view from the actor-owned connection.
         self.model.screen = self.model.connection.screen();
@@ -896,7 +908,7 @@ impl Loop {
                 this.drew_nothing_yet = false;
                 // The fontdb scan is paid on the warm-up thread, not here, and
                 // no paragraph caches against a fallback family.
-                if let Err(error) = crate::shell::wait_fonts_ready() {
+                if let Err(error) = crate::shell::wait_fonts_ready().await {
                     tracing::error!("shell cannot paint: {error}");
                     return;
                 }
@@ -909,7 +921,9 @@ impl Loop {
                 this.cursor,
                 &this.redraw,
                 &mut this.hidden_since_present,
-            ) {
+            )
+            .await
+            {
                 Painted::Shown(_) | Painted::Hidden | Painted::Requested => {}
                 Painted::Deferred(retry_at) => {
                     this.pending = this.pending.merge(Deadline::at(retry_at));
@@ -937,22 +951,21 @@ impl Loop {
         }
         this.immediate = true;
         publish(&this.model);
-        if apply_visibility(this.surface, &this.model) == Visibility::Hidden {
+        if apply_visibility(this.surface, &this.model).await == Visibility::Hidden {
             this.hidden_since_present = true;
         }
     }
 }
 
-/// Resolves every request that waited for a widget tree, applies the edits
-/// they and earlier passes queued, and opens the edit menu one of them asked
-/// for.
+/// Resolves the requests that waited for a widget tree, applies the queued
+/// edits, and opens the edit menu if one was requested.
 fn resolve_deferred(
     ui: &mut Ui<'_>,
     painter: &mut Painter,
     model: &Model,
     deferred: &mut Vec<Deferred>,
     queued: &mut Vec<Apply>,
-    wake_tx: &Sender<Work>,
+    wake_tx: &UnboundedSender<Work>,
     actions: crate::shell::ApplicationActions,
 ) {
     let fields = Fields::collect(ui, painter.renderer());
@@ -1023,16 +1036,16 @@ fn retained_settings(
     offset.get().map(|offset| (focused.get(), offset))
 }
 
-/// Runs `update` with the drained events followed by a `RedrawRequested` —
-/// the event widgets commit hover, press, focus and caret state on — and
-/// services the clipboard traffic it produced.
+/// Runs `update` with the drained events followed by a `RedrawRequested`, on
+/// which widgets commit hover, press, focus and caret state. Then services the
+/// clipboard traffic `update` produced.
 fn update_ui(
     ui: &mut Ui<'_>,
     painter: &mut Painter,
     events: &mut Vec<Event>,
     cursor: Cursor,
     waker: &shell::Waker,
-    wake_tx: &Sender<Work>,
+    wake_tx: &UnboundedSender<Work>,
 ) -> Updated {
     events.push(Event::Window(
         window::Event::RedrawRequested(Instant::now()),
@@ -1100,9 +1113,8 @@ enum Painted {
     Requested,
 }
 
-/// The shell overlay's own producer: a deferred acquire with no retry deadline
-/// asks it for the wake that re-runs the pass.
-struct Redraw(Sender<Work>);
+/// The shell overlay's frame source: `request_frame` queues a `Work::Redraw`.
+struct Redraw(UnboundedSender<Work>);
 
 impl FrameSource for Redraw {
     fn request_frame(&self) {
@@ -1117,7 +1129,7 @@ impl FrameSource for Redraw {
 /// Hidden, the widget tree still updates and nothing is presented: a present
 /// against a surface that is not on screen blocks the thread inside the
 /// compositor's FIFO queue.
-fn paint(
+async fn paint(
     painter: &mut Painter,
     surface: SurfaceHandle,
     ui: &mut UserInterface<'_, Message, Theme, iced_wgpu::Renderer>,
@@ -1126,7 +1138,7 @@ fn paint(
     redraw: &Redraw,
     hidden_since_present: &mut bool,
 ) -> Painted {
-    let visibility = apply_visibility(surface, model);
+    let visibility = apply_visibility(surface, model).await;
     if visibility == Visibility::Hidden {
         *hidden_since_present = true;
     } else if std::mem::take(hidden_since_present) {
@@ -1197,15 +1209,14 @@ fn apply_queued<'a, Message: 'a>(
     produced
 }
 
-/// Queues the acts `command` becomes for `target`, and requests the clipboard
-/// read that `Paste` needs. An edit chosen from a menu leaves keyboard focus
-/// where it is, so the edit menu acts on an unfocused field on Wayland and X11.
+/// Queues the act for `command` on `target`. `Paste` requests a clipboard
+/// read instead.
 fn queue_edit(
     fields: &Fields,
     target: &Target,
     command: jfn_input::EditCommand,
     queued: &mut Vec<Apply>,
-    tx: &Sender<Work>,
+    tx: &UnboundedSender<Work>,
 ) {
     use jfn_input::EditCommand as E;
     let field = match target {
@@ -1232,7 +1243,7 @@ fn queue_edit(
 
 /// Requests the OS clipboard's text; the reply arrives as
 /// [`Work::SelectionText`].
-fn read_clipboard(tx: Sender<Work>, reader: Reader) {
+fn read_clipboard(tx: UnboundedSender<Work>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
@@ -1248,7 +1259,7 @@ fn read_clipboard(tx: Sender<Work>, reader: Reader) {
 
 /// Requests the primary selection's text, replying `None` on a backend that
 /// serves none.
-fn read_primary(tx: Sender<Work>, reader: Reader) {
+fn read_primary(tx: UnboundedSender<Work>, reader: Reader) {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return;
     };
@@ -1353,7 +1364,7 @@ fn publish(model: &Model) {
 /// Writes the overlay surface's visibility and returns once the commit
 /// carrying it has landed. The surface's own backend holds the value; the model
 /// holds only what it asked for.
-fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
+async fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return Visibility::Hidden;
     };
@@ -1361,12 +1372,13 @@ fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
         .platform()
         .set_surface_visibility(surface, model.visibility())
         .acknowledged()
+        .await
 }
 
-fn wait_for_target(
+async fn wait_for_target(
     surface: SurfaceHandle,
-    rx: &Receiver<Work>,
-    wake_tx: &Sender<Work>,
+    rx: &mut UnboundedReceiver<Work>,
+    wake_tx: &UnboundedSender<Work>,
     pending: &mut Vec<Work>,
 ) -> Result<jfn_gpu_paint::WindowTarget, TargetWaitError> {
     let lease = jfn_platform_abi::try_lease().ok_or(TargetWaitError::NoPlatform)?;
@@ -1381,10 +1393,11 @@ fn wait_for_target(
     await_target(rx, pending, Instant::now() + TARGET_WAIT, || {
         plat.surface_window_target(surface)
     })
+    .await
 }
 
-fn await_target<T>(
-    rx: &Receiver<Work>,
+async fn await_target<T>(
+    rx: &mut UnboundedReceiver<Work>,
     pending: &mut Vec<Work>,
     deadline: Instant,
     mut query: impl FnMut() -> Option<T>,
@@ -1396,11 +1409,12 @@ fn await_target<T>(
         if Instant::now() >= deadline {
             return Err(TargetWaitError::Timeout);
         }
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Work::Shutdown) => return Err(TargetWaitError::Shutdown),
-            Ok(work) => pending.push(work),
-            Err(RecvTimeoutError::Disconnected) => return Err(TargetWaitError::Disconnected),
-            Err(RecvTimeoutError::Timeout) => return Err(TargetWaitError::Timeout),
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(timeout, rx.recv()).await {
+            Ok(Some(Work::Shutdown)) => return Err(TargetWaitError::Shutdown),
+            Ok(Some(work)) => pending.push(work),
+            Ok(None) => return Err(TargetWaitError::Disconnected),
+            Err(_elapsed) => return Err(TargetWaitError::Timeout),
         }
     }
 }
@@ -1434,72 +1448,98 @@ pub(crate) fn window_point(p: Point) -> WindowPoint {
 
 #[cfg(test)]
 mod tests {
+    fn reporting(
+        body: impl FnOnce() + Send + 'static,
+    ) -> (std::thread::JoinHandle<()>, super::oneshot::Receiver<()>) {
+        let (exit, exited) = super::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let _exit = exit;
+            body();
+        });
+        (thread, exited)
+    }
+
+    fn private_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn bounded_join_observes_exit_and_panic() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (thread, exited) = reporting(|| {});
         assert_eq!(
-            super::join_bounded(std::thread::spawn(|| {}), super::SHUTDOWN_TIMEOUT),
+            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
             super::JoinOutcome::Terminated
         );
+        let (thread, exited) = reporting(|| std::panic::resume_unwind(Box::new("test panic")));
         assert_eq!(
-            super::join_bounded(
-                std::thread::spawn(|| std::panic::resume_unwind(Box::new("test panic"))),
-                super::SHUTDOWN_TIMEOUT
-            ),
+            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
             super::JoinOutcome::Panicked
         );
     }
 
     #[test]
     fn bounded_join_does_not_wait_for_a_blocked_worker() {
-        let (tx, rx) = super::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            rx.recv().unwrap_or_default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = super::oneshot::channel::<()>();
+        let (thread, exited) = reporting(move || {
+            rx.blocking_recv().unwrap_or_default();
         });
         assert_eq!(
-            super::join_bounded(thread, super::Duration::ZERO),
+            rt.block_on(super::join_bounded(thread, exited, super::Duration::ZERO)),
             super::JoinOutcome::TimedOut
         );
-        // Release the worker and its joiner after the bounded wait returns.
+        // Release the worker after the bounded wait returns.
         drop(tx);
     }
 
     #[test]
     fn target_wait_preserves_work_and_observes_readiness() {
-        let (tx, rx) = super::channel();
+        let rt = private_runtime();
+        let (tx, mut rx) = super::unbounded_channel();
         tx.send(super::Work::OpenAbout).unwrap();
         let mut pending = Vec::new();
         let mut queries = 0;
-        let target = super::await_target(
-            &rx,
+        let target = rt.block_on(super::await_target(
+            &mut rx,
             &mut pending,
             super::Instant::now() + super::TARGET_WAIT,
             || {
                 queries += 1;
                 (queries == 2).then_some(42)
             },
-        );
+        ));
         assert_eq!(target, Ok(42));
         assert!(matches!(pending.as_slice(), [super::Work::OpenAbout]));
     }
 
     #[test]
     fn target_wait_stops_on_shutdown_or_deadline() {
-        let (tx, rx) = super::channel();
+        let rt = private_runtime();
+        let (tx, mut rx) = super::unbounded_channel();
         tx.send(super::Work::Shutdown).unwrap();
         let mut pending = Vec::new();
         assert_eq!(
-            super::await_target(
-                &rx,
+            rt.block_on(super::await_target(
+                &mut rx,
                 &mut pending,
                 super::Instant::now() + super::TARGET_WAIT,
                 || None::<()>
-            ),
+            )),
             Err(super::TargetWaitError::Shutdown)
         );
         // A continuous work stream must not extend the deadline.
         tx.send(super::Work::Redraw).unwrap();
         assert_eq!(
-            super::await_target(&rx, &mut pending, super::Instant::now(), || None::<()>),
+            rt.block_on(super::await_target(
+                &mut rx,
+                &mut pending,
+                super::Instant::now(),
+                || None::<()>
+            )),
             Err(super::TargetWaitError::Timeout)
         );
         assert!(pending.is_empty());
