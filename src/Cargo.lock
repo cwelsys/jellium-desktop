@@ -2742,7 +2742,6 @@ dependencies = [
  "cef",
  "jfn-gpu-paint",
  "jfn-input",
- "jfn-mpv",
  "jfn-platform-abi",
  "jfn-playback",
  "jfn-windows-sink",
