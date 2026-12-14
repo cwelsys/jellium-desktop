@@ -14,7 +14,7 @@ use jfn_linux_util::dmabuf_probe::jfn_wl_dmabuf_probe;
 // Helpers
 // =====================================================================
 
-fn paint_name(mode: crate::paint_override::WlPaintOverride) -> &'static str {
+const fn paint_name(mode: crate::paint_override::WlPaintOverride) -> &'static str {
     use crate::paint_override::WlPaintOverride as M;
     match mode {
         M::Dmabuf => "dmabuf",
@@ -57,10 +57,11 @@ fn dmabuf_available(native_display: *mut c_void) -> bool {
 // init / cleanup
 // =====================================================================
 
-pub(crate) async fn init(
+pub fn init(
     rt: &'static crate::runtime::WlRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+    use crate::paint_override::WlPaintOverride as Req;
     use jfn_platform_abi::PlatformInitError as Error;
     let Some(display) = crate::app_conn::app_display(rt) else {
         return Err(Error::backend(
@@ -85,7 +86,6 @@ pub(crate) async fn init(
     // after this point won't start a spurious transition.
     core.was_fullscreen = jfn_playback::ingest_driver::jfn_playback_fullscreen();
 
-    use crate::paint_override::WlPaintOverride as Req;
     let requested = rt.paint_request();
     let explicit = requested.is_some();
     let entry = requested.unwrap_or(Req::Dmabuf);
@@ -152,7 +152,7 @@ pub(crate) async fn init(
     Ok(())
 }
 
-pub(crate) async fn cleanup(
+pub async fn cleanup(
     rt: &'static crate::runtime::WlRuntime,
 ) -> Result<(), jfn_platform_abi::DetachError> {
     use jfn_platform_abi::DetachError;
@@ -173,7 +173,7 @@ pub(crate) async fn cleanup(
     let root = DetachError::joined("Wayland root window", crate::root_window::cleanup(rt));
     let input = DetachError::joined(
         "Wayland input",
-        crate::input_lifecycle::lifecycle_cleanup(rt),
+        rt.input().map_or(Ok(()), |input| input.shutdown(rt)),
     );
     // WlState lives until process exit.
     DetachError::first([menu, root, input])

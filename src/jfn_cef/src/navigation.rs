@@ -3,7 +3,8 @@
 pub struct Navigation(u64);
 impl Navigation {
     /// The caller must use a fresh ID for each navigation in its session.
-    pub fn new(id: u64) -> Self {
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
         Self(id)
     }
 }
@@ -15,11 +16,15 @@ pub struct NavigationPresented {
     navigation: Navigation,
 }
 impl NavigationPresented {
-    pub(crate) fn witnessed(navigation: Navigation, presented: jfn_gpu_paint::Presented) -> Self {
-        let _consumed = presented;
+    pub(crate) const fn witnessed(
+        navigation: Navigation,
+        presented: jfn_gpu_paint::Presented,
+    ) -> Self {
+        let _ = presented;
         Self { navigation }
     }
-    pub fn navigation(self) -> Navigation {
+    #[must_use]
+    pub const fn navigation(self) -> Navigation {
         self.navigation
     }
 }

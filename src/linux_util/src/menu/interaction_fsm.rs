@@ -45,12 +45,15 @@ pub fn step(
             let Some(layout) = layout else {
                 return vec![];
             };
-            let hit = layout.row_at(x, y).map_or(-1, |i| i as i32);
-            if hit != s.active {
+            let hit = layout
+                .row_at(x, y)
+                .and_then(|i| i32::try_from(i).ok())
+                .unwrap_or(-1);
+            if hit == s.active {
+                vec![]
+            } else {
                 s.active = hit;
                 vec![MenuEffect::Redraw]
-            } else {
-                vec![]
             }
         }
         MenuEvent::Press { x, y } => {
@@ -62,42 +65,33 @@ pub fn step(
             }
             // In-bounds press on a separator/disabled row or the padding band is
             // ignored, not a dismiss.
-            match layout.row_at(x, y).and_then(|idx| items.get(idx)) {
-                Some(item) => vec![MenuEffect::Close(item.id)],
-                None => vec![],
-            }
+            layout
+                .row_at(x, y)
+                .and_then(|idx| items.get(idx))
+                .map_or_else(Vec::new, |item| vec![MenuEffect::Close(item.id)])
         }
         MenuEvent::Key(keysym) => match keysym {
             XK_ESCAPE | XK_TAB => vec![MenuEffect::Close(-1)],
-            XK_RETURN | XK_KP_ENTER | XK_SPACE => match selectable(items, s.active) {
-                Some(id) => vec![MenuEffect::Close(id)],
-                None => vec![],
-            },
+            XK_RETURN | XK_KP_ENTER | XK_SPACE => usize::try_from(s.active)
+                .ok()
+                .and_then(|i| items.get(i))
+                .filter(|i| i.enabled && !i.separator)
+                .map_or_else(Vec::new, |i| vec![MenuEffect::Close(i.id)]),
             XK_DOWN | XK_UP => {
                 let Some(layout) = layout else {
                     return vec![];
                 };
                 let next = layout.step(s.active, keysym == XK_DOWN);
-                if next != s.active {
+                if next == s.active {
+                    vec![]
+                } else {
                     s.active = next;
                     vec![MenuEffect::Redraw]
-                } else {
-                    vec![]
                 }
             }
             _ => vec![],
         },
     }
-}
-
-/// The id of `active` when it names an item that exists, is enabled and is not
-/// a separator.
-fn selectable(items: &[MenuItem], active: i32) -> Option<i32> {
-    usize::try_from(active)
-        .ok()
-        .and_then(|i| items.get(i))
-        .filter(|i| i.enabled && !i.separator)
-        .map(|i| i.id)
 }
 
 #[cfg(test)]

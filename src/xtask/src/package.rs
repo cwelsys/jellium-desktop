@@ -29,7 +29,7 @@ const TARGET: Target = if cfg!(target_os = "windows") {
 };
 
 pub fn run(args: &PackageArgs) -> Result<()> {
-    let ver = version::read()?;
+    let ver = version::read();
     let dist = std::path::absolute(&args.dist)?;
     std::fs::create_dir_all(&dist)?;
 
@@ -64,7 +64,7 @@ fn write_archive(prefix: &Path, out: &Path) -> Result<()> {
     }
 }
 
-fn current_arch() -> &'static str {
+const fn current_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         if cfg!(target_os = "windows") {
             "arm64"

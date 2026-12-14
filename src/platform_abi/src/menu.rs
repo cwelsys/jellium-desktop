@@ -15,8 +15,8 @@ pub struct MenuSelection {
 }
 
 impl MenuSelection {
-    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> MenuSelection {
-        MenuSelection {
+    pub fn new(f: impl FnOnce(c_int) + Send + 'static) -> Self {
+        Self {
             resolve: Some(Box::new(f)),
         }
     }
@@ -47,12 +47,14 @@ pub struct MenuItem {
 }
 
 /// True when at least one item is enabled and not a separator.
+#[must_use]
 pub fn menu_has_selectable(items: &[MenuItem]) -> bool {
     items.iter().any(|i| i.enabled && !i.separator)
 }
 
 /// `initial` when it names an enabled, non-separator item, else
 /// [`MENU_DISMISSED`].
+#[must_use]
 pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
     usize::try_from(initial)
         .ok()
@@ -65,8 +67,9 @@ pub fn menu_initial_row(items: &[MenuItem], initial: c_int) -> c_int {
 pub struct MenuHandle(NonZeroU64);
 
 impl MenuHandle {
-    pub fn new(id: NonZeroU64) -> MenuHandle {
-        MenuHandle(id)
+    #[must_use]
+    pub const fn new(id: NonZeroU64) -> Self {
+        Self(id)
     }
 }
 
@@ -92,6 +95,7 @@ pub enum MenuScript {
     SelectMenu,
 }
 
+#[must_use]
 pub fn menu_scripts(kind: MenuKind) -> &'static [MenuScript] {
     let Some(lease) = crate::try_lease() else {
         return &[];
@@ -147,13 +151,23 @@ pub enum MenuShutdownError {
 pub trait MenuHost: Send + Sync {
     fn warm(&self) {}
 
+    /// # Errors
+    /// Fails when the menu has nothing selectable, the menu engine is not
+    /// running, no window can raise it, or the window state it was requested
+    /// under has been replaced.
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError>;
 
+    /// # Errors
+    /// Fails when the end request cannot be delivered to the menu thread.
     fn hide(&self, _handle: MenuHandle) -> Result<(), MenuHideError> {
         Ok(())
     }
 
     /// Resolves any pending selection with [`MENU_DISMISSED`].
+    ///
+    /// # Errors
+    /// Fails when the menu thread panicked or the end request cannot be
+    /// delivered to it.
     fn shutdown(&self) -> Result<(), MenuShutdownError> {
         Ok(())
     }
@@ -181,7 +195,7 @@ pub struct MenuPaint {
     pub basis: crate::geometry::WindowBasis,
 }
 
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct MenuMetrics {
     /// Physical pixels per logical pixel.
     pub scale: crate::geometry::Scale,

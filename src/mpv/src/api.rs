@@ -38,7 +38,7 @@ fn raw() -> *mut sys::mpv_handle {
     crate::boot::current_raw_handle().unwrap_or(std::ptr::null_mut())
 }
 
-unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a CStr> {
+const unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a CStr> {
     if p.is_null() {
         None
     } else {
@@ -60,14 +60,14 @@ pub unsafe fn jfn_mpv_set_property_flag_async(name: *const c_char, value: bool) 
     let Some(n) = (unsafe { cstr(name) }) else {
         return;
     };
-    let mut flag: i32 = if value { 1 } else { 0 };
+    let mut flag: i32 = i32::from(value);
     unsafe {
         sys::mpv_set_property_async(
             h,
             0,
             n.as_ptr(),
             sys::mpv_format::MPV_FORMAT_FLAG,
-            &mut flag as *mut _ as *mut c_void,
+            (&raw mut flag).cast::<c_void>(),
         );
     }
 }
@@ -87,7 +87,7 @@ pub unsafe fn jfn_mpv_set_property_double_async(name: *const c_char, value: f64)
             0,
             n.as_ptr(),
             sys::mpv_format::MPV_FORMAT_DOUBLE,
-            &mut v as *mut _ as *mut c_void,
+            (&raw mut v).cast::<c_void>(),
         );
     }
 }
@@ -107,7 +107,7 @@ pub unsafe fn jfn_mpv_set_property_int_async(name: *const c_char, value: i64) {
             0,
             n.as_ptr(),
             sys::mpv_format::MPV_FORMAT_INT64,
-            &mut v as *mut _ as *mut c_void,
+            (&raw mut v).cast::<c_void>(),
         );
     }
 }
@@ -130,7 +130,7 @@ pub unsafe fn jfn_mpv_set_property_string_async(name: *const c_char, value: *con
             0,
             n.as_ptr(),
             sys::mpv_format::MPV_FORMAT_STRING,
-            &mut ptr as *mut _ as *mut c_void,
+            (&raw mut ptr).cast::<c_void>(),
         );
     }
 }
@@ -151,13 +151,14 @@ pub unsafe fn jfn_mpv_get_property_int(name: *const c_char, out: *mut i64) -> i3
             h,
             n.as_ptr(),
             sys::mpv_format::MPV_FORMAT_INT64,
-            out as *mut c_void,
+            out.cast::<c_void>(),
         )
     }
 }
 
 /// Sync string property read. Returns a malloc'd UTF-8 C string the
 /// caller must free with [`jfn_mpv_free_string`], or NULL on failure.
+#[must_use]
 pub unsafe fn jfn_mpv_get_property_string(name: *const c_char) -> *mut c_char {
     let h = raw();
     if h.is_null() {
@@ -173,7 +174,7 @@ pub unsafe fn jfn_mpv_get_property_string(name: *const c_char) -> *mut c_char {
     // libmpv owns p (mpv_free required). Copy into a Rust-allocated
     // CString so the caller's free pairs with `jfn_mpv_free_string`.
     let out = unsafe { CStr::from_ptr(p) }.to_owned();
-    unsafe { sys::mpv_free(p as *mut c_void) };
+    unsafe { sys::mpv_free(p.cast::<c_void>()) };
     out.into_raw()
 }
 
@@ -195,9 +196,9 @@ pub unsafe fn jfn_mpv_command_async(args: *const *const c_char, n: usize) {
     if slice.iter().any(|p| p.is_null()) {
         return;
     }
-    let mut argv: Vec<*const c_char> = slice.to_vec();
-    argv.push(std::ptr::null());
-    unsafe { sys::mpv_command_async(h, 0, argv.as_ptr() as *mut _) };
+    let mut terminated: Vec<*const c_char> = slice.to_vec();
+    terminated.push(std::ptr::null());
+    unsafe { sys::mpv_command_async(h, 0, terminated.as_ptr().cast_mut()) };
 }
 
 // =============================================================================
@@ -214,6 +215,7 @@ pub enum WaitEvent {
 /// Pumps libmpv's event queue. Returns the raw `mpv_event*` libmpv owns;
 /// valid only until the next call on the same handle. NULL if the handle
 /// is missing.
+#[must_use]
 pub fn jfn_mpv_wait_event(timeout: f64) -> *mut sys::mpv_event {
     let h = raw();
     if h.is_null() {
@@ -226,6 +228,7 @@ pub const NO_WAIT: f64 = 0.0;
 pub const WAIT_FOREVER: f64 = -1.0;
 
 /// A missing handle and `MPV_EVENT_NONE` both collapse to [`WaitEvent::None`].
+#[must_use]
 pub fn wait_event_owned(timeout: f64) -> WaitEvent {
     let ev = jfn_mpv_wait_event(timeout);
     if ev.is_null() {
@@ -245,7 +248,9 @@ pub fn jfn_mpv_wakeup() {
     }
 }
 
-/// Install a C-style wakeup callback against the singleton mpv handle. The
+/// Install a C-style wakeup callback against the singleton mpv handle.
+///
+/// The
 /// callback fires from a foreign thread whenever libmpv queues a new
 /// event; per the libmpv docs it must return promptly and call no
 /// blocking API.
@@ -302,11 +307,12 @@ pub fn jfn_mpv_stop() {
     cmd(&[c"stop"]);
 }
 pub fn jfn_mpv_seek_absolute(secs: f64) {
-    let s = CString::new(format!("{}", secs)).unwrap_or_default();
+    let s = CString::new(format!("{secs}")).unwrap_or_default();
     cmd(&[c"seek", &s, c"absolute"]);
 }
 /// The UI slider's last value and the boost it is scaled by at mpv, so a
 /// boost change can re-apply without waiting for the next slider move.
+#[derive(Clone, Copy)]
 struct Volume {
     slider: Option<f64>,
     scale: f64,
@@ -317,7 +323,7 @@ static VOLUME: Mutex<Volume> = Mutex::new(Volume {
     scale: 1.0,
 });
 
-fn apply_volume(v: &Volume) {
+fn apply_volume(v: Volume) {
     if let Some(slider) = v.slider {
         let max = f64::from(crate::boot::VOLUME_MAX);
         unsafe { set_double(c"volume", (slider * v.scale).round().min(max)) };
@@ -325,15 +331,21 @@ fn apply_volume(v: &Volume) {
 }
 
 pub fn jfn_mpv_set_volume(v: f64) {
-    let mut vol = VOLUME.lock();
-    vol.slider = Some(v);
-    apply_volume(&vol);
+    let vol = {
+        let mut vol = VOLUME.lock();
+        vol.slider = Some(v);
+        *vol
+    };
+    apply_volume(vol);
 }
 
 pub fn jfn_mpv_set_volume_scale(scale: f64) {
-    let mut vol = VOLUME.lock();
-    vol.scale = scale;
-    apply_volume(&vol);
+    let vol = {
+        let mut vol = VOLUME.lock();
+        vol.scale = scale;
+        *vol
+    };
+    apply_volume(vol);
 }
 pub fn jfn_mpv_set_muted(v: bool) {
     unsafe { set_flag(c"mute", v) };
@@ -431,9 +443,7 @@ fn pending_slot() -> &'static Mutex<PendingTrack> {
 }
 
 unsafe fn cstr_to_string(p: *const c_char) -> String {
-    unsafe { cstr(p) }
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    unsafe { cstr(p) }.map_or_else(String::new, |s| s.to_string_lossy().into_owned())
 }
 
 pub unsafe fn jfn_mpv_load_file(path: *const c_char, opts: *const JfnMpvLoadOptions) {
@@ -576,7 +586,9 @@ pub unsafe fn jfn_mpv_set_geometry(g: *const c_char) {
 pub const BACKGROUND_COLOR_REPLY: crate::event::ReplyUserdata = 1;
 
 /// Enqueues an async read of mpv's `background-color` on the core dispatch
-/// queue; never parks the caller on mpv's core lock. No-op without a live
+/// queue; never parks the caller on mpv's core lock.
+///
+/// No-op without a live
 /// handle. The answer arrives as a `GetPropertyReply` tagged
 /// [`BACKGROUND_COLOR_REPLY`]; decode it with
 /// [`background_color_from_reply`].
@@ -597,6 +609,7 @@ pub fn jfn_mpv_request_background_color() {
 
 /// Packed 0x00RRGGBB parsed from a [`BACKGROUND_COLOR_REPLY`] payload.
 /// `None` when the reply carried no string value.
+#[must_use]
 pub fn background_color_from_reply(value: &crate::PropertyValue) -> Option<u32> {
     match value {
         crate::PropertyValue::String(s) => Some(crate::color::parse(s)),
@@ -618,6 +631,7 @@ pub const STARTUP_BACKGROUND_SET_REPLY: crate::event::ReplyUserdata = 2;
 /// Async `background-color` write; mpv answers with a `SetPropertyReply`
 /// tagged [`STARTUP_BACKGROUND_SET_REPLY`] once it has been applied. Returns
 /// `false` when nothing was queued, so no reply will follow.
+#[must_use]
 pub unsafe fn jfn_mpv_set_startup_background_color_hex(hex: *const c_char) -> bool {
     let h = raw();
     let Some(v) = (unsafe { cstr(hex) }) else {
@@ -633,7 +647,7 @@ pub unsafe fn jfn_mpv_set_startup_background_color_hex(hex: *const c_char) -> bo
             STARTUP_BACKGROUND_SET_REPLY,
             c"background-color".as_ptr(),
             sys::mpv_format::MPV_FORMAT_STRING,
-            &mut ptr as *mut _ as *mut c_void,
+            (&raw mut ptr).cast::<c_void>(),
         ) >= 0
     }
 }

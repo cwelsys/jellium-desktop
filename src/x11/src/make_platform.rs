@@ -81,18 +81,22 @@ impl Platform for X11Platform {
         Ok(())
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        _placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
         // Surfaces exist from platform init on; before it there is nothing to
         // present one with.
-        let Some(gpu) = self.gpu.get() else {
-            tracing::error!(target: "Platform", "surface allocated before platform init");
-            return SurfaceHandle::NONE;
-        };
-        surface::alloc_surface(initial, std::sync::Arc::clone(gpu)).to_handle()
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(
+            surface::alloc_surface(jfn_platform_abi::Overlay::Web, std::sync::Arc::clone(gpu))
+                .to_handle(),
+        )
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        let gpu = self.gpu.get().ok_or(jfn_platform_abi::AllocError)?;
+        Ok(
+            surface::alloc_surface(jfn_platform_abi::Overlay::Shell, std::sync::Arc::clone(gpu))
+                .to_handle(),
+        )
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
@@ -121,11 +125,6 @@ impl Platform for X11Platform {
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         surface::set_visibility(SurfaceId::from_handle(s), visibility)
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        let ids: Vec<SurfaceId> = ordered.iter().map(|&h| SurfaceId::from_handle(h)).collect();
-        surface::apply_stack(&ids)
     }
 
     fn menu_delivery(
@@ -198,7 +197,11 @@ impl Platform for X11Platform {
     }
 
     fn display_scale(&self, at: Option<WindowPos>) -> jfn_platform_abi::Scale {
-        crate::scale::display_scale(at)
+        tracing::trace!(
+            target: "x11::scale",
+            "X11 DPI is per-server, so {at:?} names the scale X11 reports"
+        );
+        crate::scale::query_display_scale()
     }
 
     // the app creates the WM-managed window; mpv embeds into its child
@@ -218,10 +221,10 @@ impl Platform for X11Platform {
         &self,
         g: &WindowGeometry,
     ) -> Result<jfn_platform_abi::PlacedGeometry, jfn_platform_abi::geometry::ClampError> {
-        Ok(match crate::lifecycle::screen_bounds() {
-            Some(bounds) => jfn_platform_abi::geometry::clamp_size_to_bounds(g, bounds),
-            None => g.on_primary(),
-        })
+        Ok(crate::lifecycle::screen_bounds().map_or_else(
+            || g.on_primary(),
+            |bounds| jfn_platform_abi::geometry::clamp_size_to_bounds(g, bounds),
+        ))
     }
 
     // the geometry and input threads own their own loops
@@ -286,6 +289,7 @@ impl Platform for X11Platform {
 }
 
 /// `rt` is the process's shared tokio runtime.
+#[must_use]
 pub fn make_x11_platform(rt: &tokio::runtime::Handle) -> Box<dyn Platform> {
     Box::new(X11Platform {
         mpv_host: crate::mpv_host::X11MpvHost::new(rt),

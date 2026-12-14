@@ -21,9 +21,7 @@ static SHOW: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Runs on the IPC task's thread: signal or post only, never block.
 pub fn set_show_handler(handler: Option<fn()>) {
-    let ptr = handler
-        .map(|f| f as *mut ())
-        .unwrap_or(std::ptr::null_mut());
+    let ptr = handler.map_or(std::ptr::null_mut(), |f| f as *mut ());
     SHOW.store(ptr, Ordering::Release);
 }
 
@@ -38,6 +36,7 @@ fn show_handler() -> Option<fn()> {
     Some(f)
 }
 
+#[must_use]
 pub fn handle(req: &Request) -> Response {
     match req {
         Request::Ping => Response::Pong,

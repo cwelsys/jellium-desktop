@@ -23,7 +23,8 @@ pub enum PlaybackAction {
 
 /// Without a registered tray item there is no way back to a hidden window, so
 /// close quits whatever the setting says.
-pub fn on_close(tray_available: bool, close_to_tray: bool) -> CloseAction {
+#[must_use]
+pub const fn on_close(tray_available: bool, close_to_tray: bool) -> CloseAction {
     if tray_available && close_to_tray {
         CloseAction::Hide
     } else {
@@ -31,7 +32,8 @@ pub fn on_close(tray_available: bool, close_to_tray: bool) -> CloseAction {
     }
 }
 
-pub fn on_activate(hidden: bool, focused: bool) -> VisibilityAction {
+#[must_use]
+pub const fn on_activate(hidden: bool, focused: bool) -> VisibilityAction {
     if !hidden && focused {
         VisibilityAction::Hide
     } else {
@@ -42,7 +44,8 @@ pub fn on_activate(hidden: bool, focused: bool) -> VisibilityAction {
 /// `raised_by_playback` distinguishes a window playback raised from one the
 /// user opened; only the former is hidden again when playback ends. Returns the
 /// action and the new flag value.
-pub fn on_video_mode(
+#[must_use]
+pub const fn on_video_mode(
     active: bool,
     hidden: bool,
     raised_by_playback: bool,
@@ -56,10 +59,13 @@ pub fn on_video_mode(
 }
 
 /// An unmapped window shows nothing, so video playing on into it wastes a
-/// decode and leaves the user's place behind. Audio is the opposite: playing
+/// decode and leaves the user's place behind.
+///
+/// Audio is the opposite: playing
 /// on with no window is the point of the tray, so it is never paused. The rule
 /// does not care who started the video — a cast is paused like anything else.
-pub fn on_hide(video_playing: bool) -> PlaybackAction {
+#[must_use]
+pub const fn on_hide(video_playing: bool) -> PlaybackAction {
     if video_playing {
         PlaybackAction::Pause
     } else {
@@ -68,10 +74,13 @@ pub fn on_hide(video_playing: bool) -> PlaybackAction {
 }
 
 /// Video resuming from any source — MPRIS, a media key, the JS UI — has to put
-/// the window back, or playback would run on with nothing on screen. Showing
+/// the window back, or playback would run on with nothing on screen.
+///
+/// Showing
 /// the window is not the mirror of this: it deliberately leaves playback
 /// paused, so looking at the window never starts audio.
-pub fn on_video_resumed(hidden: bool) -> VisibilityAction {
+#[must_use]
+pub const fn on_video_resumed(hidden: bool) -> VisibilityAction {
     if hidden {
         VisibilityAction::Show
     } else {

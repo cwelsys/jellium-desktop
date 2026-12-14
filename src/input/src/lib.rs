@@ -19,8 +19,8 @@ pub mod touch;
 
 pub use route::{Routing, ShellHit, ShellState, Target};
 pub use sink::{
-    EditCommand, FieldEdit, ShellInput, WebInput, field_edit, install_shell, install_web,
-    publish_field_edit, publish_shell_state, shell_state, web_became_live,
+    EditCommand, FieldEdit, FieldText, ShellInput, WebInput, field_edit, install_shell,
+    install_web, publish_field_edit, publish_shell_state, shell_state, web_became_live,
 };
 pub use touch::TouchPhase;
 
@@ -43,6 +43,8 @@ fn report_window_state(e: &WindowStateError) {
     }
 }
 
+/// # Errors
+/// Fails when the window state cannot be read.
 pub fn web_to_window_point(p: WebPoint) -> Result<(WindowPoint, WindowBasis), WindowStateError> {
     let state = window_state_for_event()?;
     Ok((from_web_point(p, state.web_top), state.basis))
@@ -54,15 +56,6 @@ const KEYEVENT_CHAR: c_int = 3;
 const MBT_LEFT: c_int = 0;
 const MBT_MIDDLE: c_int = 1;
 const MBT_RIGHT: c_int = 2;
-
-fn cef_button(button_code: u32) -> Option<c_int> {
-    match button_code {
-        buttons::BTN_LEFT => Some(MBT_LEFT),
-        buttons::BTN_RIGHT => Some(MBT_RIGHT),
-        buttons::BTN_MIDDLE => Some(MBT_MIDDLE),
-        _ => None,
-    }
-}
 
 fn routing() -> Result<Option<Routing>, WindowStateError> {
     let Some(shell) = sink::shell_state() else {
@@ -110,6 +103,7 @@ pub struct PointerFocus {
 }
 
 impl PointerFocus {
+    #[must_use]
     pub const fn new() -> Self {
         Self { hovered: None }
     }
@@ -179,8 +173,11 @@ pub fn jfn_input_dispatch_mouse_button(
     p: WindowPoint,
     mods: u32,
 ) {
-    let Some(btn) = cef_button(button_code) else {
-        return;
+    let btn = match button_code {
+        buttons::BTN_LEFT => MBT_LEFT,
+        buttons::BTN_RIGHT => MBT_RIGHT,
+        buttons::BTN_MIDDLE => MBT_MIDDLE,
+        _ => return,
     };
     let routing = match routing() {
         Ok(Some(routing)) => routing,
@@ -341,7 +338,7 @@ pub fn jfn_input_dispatch_utf16(unit: u16, modifiers: u32, native_code: u32, is_
                 KEYEVENT_CHAR,
                 modifiers,
                 c_int::from(unit),
-                native_code as c_int,
+                native_code.cast_signed(),
                 is_system_key,
                 unit,
                 unit,
@@ -377,7 +374,7 @@ pub fn jfn_input_dispatch_char(codepoint: u32, mods: u32, native_code: u32) {
                         KEYEVENT_CHAR,
                         mods,
                         c_int::from(unit),
-                        native_code as c_int,
+                        native_code.cast_signed(),
                         false,
                         unit,
                         unit,

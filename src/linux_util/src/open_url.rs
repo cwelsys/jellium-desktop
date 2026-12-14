@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 /// Before launching `xdg-open`, determine how to handle the `WAYLAND_DISPLAY` environment variable.
+#[derive(Clone, Copy)]
 enum WaylandDisplay<'a> {
     /// Use the current value of `WAYLAND_DISPLAY` from the environment.
     Inherit,
@@ -21,10 +22,7 @@ pub fn open(url: &str) {
 
 /// Open the given URL using `xdg-open`, with optional control over the `WAYLAND_DISPLAY` environment variable.
 pub fn open_with_wayland_display(url: &str, wayland_display: Option<&str>) {
-    let display = match wayland_display {
-        Some(display) => WaylandDisplay::Set(display),
-        None => WaylandDisplay::Unset,
-    };
+    let display = wayland_display.map_or(WaylandDisplay::Unset, WaylandDisplay::Set);
     spawn(url, display);
 }
 

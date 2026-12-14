@@ -11,7 +11,7 @@ use crate::SharedTexture;
 use crate::error::SurfaceLost;
 use crate::shared::{ImportFailed, Imported, Opened};
 
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("jfn_gpu_paint device"),
@@ -38,7 +38,7 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, Surfa
 /// The extent is part of the key because the producer hands the same address
 /// back at a new size after a relayout; keying on identity alone samples a
 /// wrapper built over the old size.
-pub(crate) struct Importer {
+pub struct Importer {
     cached: Option<Cached>,
 }
 
@@ -55,8 +55,10 @@ impl Importer {
     pub(crate) fn new() -> Self {
         Self { cached: None }
     }
+}
 
-    pub(crate) fn import(
+impl super::Import for Importer {
+    fn import(
         &mut self,
         device: &wgpu::Device,
         frame: &SharedTexture,
@@ -166,9 +168,4 @@ fn formats(pixel_format: u32) -> (MTLPixelFormat, wgpu::TextureFormat) {
 }
 
 /// Metal has no queue-family ownership to transfer.
-pub(crate) fn acquire_barrier(
-    _device: &wgpu::Device,
-    _encoder: &mut wgpu::CommandEncoder,
-    _image: u64,
-) {
-}
+pub fn acquire_barrier(_device: &wgpu::Device, _encoder: &mut wgpu::CommandEncoder, _image: u64) {}

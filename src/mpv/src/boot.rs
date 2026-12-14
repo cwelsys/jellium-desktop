@@ -16,7 +16,9 @@ use crate::handle::Handle;
 use crate::sys;
 
 /// Ceiling for the `volume` property, raised from mpv's own default of 130 so
-/// the web layer's volume-boost setting has somewhere to go. The select in
+/// the web layer's volume-boost setting has somewhere to go.
+///
+/// The select in
 /// `src/web/native-shim.js` must not offer a percentage above this.
 pub const VOLUME_MAX: u32 = 200;
 
@@ -29,17 +31,11 @@ pub enum DisplayBackend {
     Other = 2,
 }
 
-impl DisplayBackend {
-    fn from_raw(v: u8) -> Self {
-        match v {
-            0 => Self::Wayland,
-            1 => Self::X11,
-            _ => Self::Other,
-        }
-    }
-}
+impl DisplayBackend {}
 
-/// Boot-time configuration handed to `jfn_mpv_handle_init`. Every
+/// Boot-time configuration handed to `jfn_mpv_handle_init`.
+///
+/// Every
 /// option applied between `mpv_create` and `mpv_initialize` lives here.
 /// All string fields are NUL-terminated UTF-8 or
 /// null; non-null pointers must remain valid for the duration of the
@@ -93,11 +89,11 @@ unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
 
 /// Set a string option, tolerating options absent from the linked libmpv build
 /// (e.g. wayland-app-id on the windows build). Warns and continues on
-/// MPV_ERROR_OPTION_NOT_FOUND; propagates other errors after logging the name.
+/// `MPV_ERROR_OPTION_NOT_FOUND`; propagates other errors after logging the name.
 fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error::Result<()> {
     match handle.set_option_string(name, value) {
         Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND.0 => {
+        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
             tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
             Ok(())
         }
@@ -112,7 +108,7 @@ fn set_option_or_skip(handle: &Handle, name: &str, value: &str) -> crate::error:
 fn set_option_flag_or_skip(handle: &Handle, name: &str, value: bool) -> crate::error::Result<()> {
     match handle.set_option_flag(name, value) {
         Ok(()) => Ok(()),
-        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND.0 => {
+        Err(e) if e.code == sys::mpv_error::MPV_ERROR_OPTION_NOT_FOUND => {
             tracing::warn!(target: "mpv", "option {} not supported by this libmpv build; skipping", name);
             Ok(())
         }
@@ -336,7 +332,9 @@ fn apply_boot_options(handle: &Handle, boot: &JfnMpvBoot) -> crate::error::Resul
     Ok(())
 }
 
-/// Create + configure + initialize the libmpv handle. On success, the
+/// Create + configure + initialize the libmpv handle.
+///
+/// On success, the
 /// raw `mpv_handle*` is returned for callers to borrow. On failure,
 /// returns null and any partially-initialized handle is destroyed
 /// before returning.
@@ -349,7 +347,11 @@ pub unsafe fn jfn_mpv_handle_init(boot: *const JfnMpvBoot) -> *mut sys::mpv_hand
         return ptr::null_mut();
     }
     let boot = unsafe { &*boot };
-    let display = DisplayBackend::from_raw(boot.display_backend);
+    let display = match boot.display_backend {
+        0 => DisplayBackend::Wayland,
+        1 => DisplayBackend::X11,
+        _ => DisplayBackend::Other,
+    };
 
     let handle = match Handle::create() {
         Ok(h) => h,
@@ -416,12 +418,14 @@ pub fn jfn_mpv_handle_terminate() {
 /// Borrow the live raw `mpv_handle*`. Returns null before
 /// [`jfn_mpv_handle_init`] succeeds and after
 /// [`jfn_mpv_handle_terminate`].
+#[must_use]
 pub fn jfn_mpv_handle_get() -> *mut sys::mpv_handle {
     current_raw_handle().unwrap_or(ptr::null_mut())
 }
 
 /// Returns the live mpv handle. `None` until [`jfn_mpv_handle_init`]
 /// has succeeded.
+#[must_use]
 pub fn current_raw_handle() -> Option<*mut sys::mpv_handle> {
     handle_slot().lock().as_ref().map(|h| h.raw())
 }

@@ -13,42 +13,31 @@ pub(super) fn on_process_message_received(
     let Some(msg) = message else { return 0 };
     let name = userfree_to_string(&msg.name());
     let args = msg.argument_list();
-    match name.as_str() {
-        "popupOptions" => {
-            if let Some(args) = args {
-                let opts = if let Some(list) = args.list(0) {
-                    let n = list.size();
-                    let mut v = Vec::with_capacity(n);
-                    for i in 0..n {
-                        v.push(userfree_to_string(&list.string(i)));
-                    }
-                    v
-                } else {
-                    Vec::new()
-                };
-                let selected = args.int(1);
-                let selectable = if let Some(list) = args.list(2) {
-                    let n = list.size();
-                    let mut v = Vec::with_capacity(n);
-                    for i in 0..n {
-                        v.push(list.int(i));
-                    }
-                    v
-                } else {
-                    Vec::new()
-                };
-                let anchor = (args.int(5) != 0).then(|| (args.int(3), args.int(4)));
-                inner.set_popup_options(opts, selected, selectable, anchor);
-            }
-            1
+    if name.as_str() == "popupOptions" {
+        if let Some(args) = args {
+            let opts = args.list(0).map_or_else(Vec::new, |list| {
+                let n = list.size();
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(userfree_to_string(&list.string(i)));
+                }
+                v
+            });
+            let selected = args.int(1);
+            let selectable = args.list(2).map_or_else(Vec::new, |list| {
+                let n = list.size();
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    v.push(list.int(i));
+                }
+                v
+            });
+            let anchor = (args.int(5) != 0).then(|| (args.int(3), args.int(4)));
+            inner.set_popup_options(opts, selected, selectable, anchor);
         }
-        _ => {
-            let message = BrowserMessage::new(name, args);
-            if inner.invoke_message_handler(message) {
-                1
-            } else {
-                0
-            }
-        }
+        1
+    } else {
+        let message = BrowserMessage::new(name, args);
+        i32::from(inner.invoke_message_handler(message))
     }
 }

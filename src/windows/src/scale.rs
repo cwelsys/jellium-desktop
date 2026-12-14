@@ -16,6 +16,7 @@ pub const BASE_DPI: NonZeroU64 = match NonZeroU64::new(96) {
 };
 
 /// The exact `dpi / 96`. `None` for a zero DPI.
+#[must_use]
 pub fn scale_from_dpi(dpi: u32) -> Option<Scale> {
     Scale::from_ratio(u64::from(dpi), BASE_DPI)
 }
@@ -53,13 +54,17 @@ pub fn display_scale(at: Option<WindowPos>) -> Scale {
 ///
 /// Windows publishes no logical size, so this backend divides the client
 /// size by the scale that DPI names.
+///
+/// # Errors
+/// Fails when `dpi` is zero, the client size does not fit a logical size at
+/// its scale, or an axis is below two pixels.
 pub fn extent(client: PhysicalSize, dpi: u32) -> Result<WindowExtent, ClientExtentError> {
     let scale = scale_from_dpi(dpi).ok_or(ClientExtentError::ZeroDpi)?;
     let logical = client.to_logical(scale).map_err(ExtentError::from)?;
     Ok(WindowExtent::new(client, scale, logical)?)
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ClientExtentError {
     #[error("the window DPI is zero")]
     ZeroDpi,
@@ -79,6 +84,9 @@ impl From<ClientExtentError> for jfn_platform_abi::WindowStateError {
     }
 }
 
+/// # Errors
+/// Fails with the sample's error, except `NoWindow`, which maps by the
+/// identity.
 pub fn view_point(
     sampled: Result<WindowExtent, WindowStateError>,
     p: PhysicalPoint,
@@ -120,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_last_physical_pixel_maps_to_the_last_logical_pixel_at_every_covered_scale() {
-        let corners: Vec<Result<(LogicalPoint, LogicalPoint), WindowStateError>> = COVERED_DPI
+        let agrees: Vec<Result<bool, WindowStateError>> = COVERED_DPI
             .into_iter()
             .map(|dpi| {
                 let e = extent(CLIENT, dpi)?;
@@ -140,10 +148,11 @@ mod tests {
                     },
                 ))
             })
-            .collect();
-        let agrees: Vec<Result<bool, WindowStateError>> = corners
-            .into_iter()
-            .map(|pair| pair.map(|(got, want)| got == want))
+            .map(
+                |pair: Result<(LogicalPoint, LogicalPoint), WindowStateError>| {
+                    pair.map(|(got, want)| got == want)
+                },
+            )
             .collect();
         assert_eq!(agrees, vec![Ok(true); COVERED_DPI.len()]);
     }

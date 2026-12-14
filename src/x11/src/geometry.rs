@@ -36,7 +36,11 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// An error is the geometry thread's panic.
+    /// Stops and joins the geometry thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the geometry thread's panic payload.
     pub fn join(&mut self) -> std::thread::Result<()> {
         self.stop.notify_one();
         self.join
@@ -152,7 +156,11 @@ pub fn start(
     });
 }
 
-/// An error is the geometry thread's panic.
+/// Stops and joins the geometry thread.
+///
+/// # Errors
+///
+/// Returns the geometry thread's panic payload.
 pub fn cleanup() -> std::thread::Result<()> {
     let mut g = G.lock();
     let joined = g.as_mut().map_or(Ok(()), Handle::join);
@@ -204,7 +212,7 @@ impl GeoWork {
         }
     }
 
-    fn latch_sync(&mut self, hi: i32, lo: u32) {
+    const fn latch_sync(&mut self, hi: i32, lo: u32) {
         if self.sync_counter == 0 {
             return;
         }
@@ -354,7 +362,13 @@ fn create_content_gc(win: u32) -> Option<u32> {
 // Command processing
 // ===================================================================
 
-fn handle_create(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId, initial: Visibility) {
+fn handle_create(
+    conn: &RustConnection,
+    work: &mut GeoWork,
+    id: SurfaceId,
+    initial: Visibility,
+    overlay: jfn_platform_abi::Overlay,
+) {
     let (Some(host), Some(paint)) = (crate::x11_state::host(), crate::x11_state::paint()) else {
         return;
     };
@@ -406,7 +420,20 @@ fn handle_create(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId, initi
         },
     );
     if !work.order.contains(&id) {
-        work.order.push(id);
+        match overlay {
+            jfn_platform_abi::Overlay::Web => work.order.insert(0, id),
+            jfn_platform_abi::Overlay::Shell => work.order.push(id),
+        }
+    }
+    if let Some(toplevel) = crate::x11_state::host().map(|h| h.toplevel) {
+        let mut prev = toplevel;
+        for id in &work.order {
+            if let Some(structure) = work.structures.get(id) {
+                structure.restack_above(conn, prev);
+                prev = structure.window();
+            }
+        }
+        let _ = conn.flush();
     }
     if let Some(record) = registry().lock().get(id) {
         record.actor.attach_content(content);
@@ -427,35 +454,6 @@ fn handle_destroy(conn: &RustConnection, work: &mut GeoWork, id: SurfaceId) {
     }
 }
 
-fn handle_set_order(conn: &RustConnection, work: &mut GeoWork, ids: Vec<SurfaceId>) {
-    // Keep only ids we still own; preserve the requested order.
-    let mut new_order: Vec<SurfaceId> = ids
-        .into_iter()
-        .filter(|id| work.structures.contains_key(id))
-        .collect();
-    // Append any owned surface the caller omitted (defensive).
-    for id in &work.order {
-        if !new_order.contains(id) {
-            new_order.push(*id);
-        }
-    }
-    work.order = new_order;
-    // Apply the z-order once, on this reorder — not every reconcile (which would
-    // feed our own ConfigureNotify back into a restack loop). Stack bottom-to-top
-    // above the app top-level.
-    let Some(toplevel) = crate::x11_state::host().map(|h| h.toplevel) else {
-        return;
-    };
-    let mut prev = toplevel;
-    for id in &work.order {
-        if let Some(structure) = work.structures.get(id) {
-            structure.restack_above(conn, prev);
-            prev = structure.window();
-        }
-    }
-    let _ = conn.flush();
-}
-
 /// Drain and apply queued structure commands. Returns whether anything changed
 /// (so the caller reconciles + re-asserts stacking).
 fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
@@ -465,12 +463,15 @@ fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
     }
     for cmd in cmds {
         match cmd {
-            GeometryCommand::Create { id, initial } => handle_create(conn, work, id, initial),
+            GeometryCommand::Create {
+                id,
+                initial,
+                overlay,
+            } => handle_create(conn, work, id, initial, overlay),
             GeometryCommand::Destroy { id } => handle_destroy(conn, work, id),
             GeometryCommand::SetVisibility { id, visibility } => {
                 work.visibility.insert(id, visibility);
             }
-            GeometryCommand::SetOrder { ids } => handle_set_order(conn, work, ids),
             GeometryCommand::SetExternal { id } => {
                 let window = registry().lock().get(id).and_then(|r| r.window);
                 if let Some(window) = window {
@@ -478,18 +479,8 @@ fn process_commands(conn: &RustConnection, work: &mut GeoWork) -> u64 {
                 }
             }
             GeometryCommand::SetTopInset { id, top_physical } => {
-                let changed = {
-                    let mut g = registry().lock();
-                    match g.get_mut(id) {
-                        Some(record) if record.top_physical != top_physical => {
-                            record.top_physical = top_physical;
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                if !changed {
-                    continue;
+                if let Some(record) = registry().lock().get_mut(id) {
+                    record.top_physical = top_physical;
                 }
             }
         }
@@ -528,7 +519,8 @@ fn watch_compositor(conn: &RustConnection, root: Window) {
         return;
     };
     if !matches!(
-        conn.xfixes_query_version(5, 0).map(|c| c.reply()),
+        conn.xfixes_query_version(5, 0)
+            .map(x11rb::cookie::Cookie::reply),
         Ok(Ok(_))
     ) {
         return;
@@ -538,7 +530,7 @@ fn watch_compositor(conn: &RustConnection, root: Window) {
             false,
             crate::lifecycle::cm_atom_name(host.screen_num).as_bytes(),
         )
-        .map(|c| c.reply())
+        .map(x11rb::cookie::Cookie::reply)
     else {
         return;
     };
@@ -556,10 +548,10 @@ fn query_geometry(conn: &RustConnection, window: Window, root: Window) -> Option
         .reply()
         .ok()?;
     Some((
-        trans.dst_x as i32,
-        trans.dst_y as i32,
-        geo.width as i32,
-        geo.height as i32,
+        i32::from(trans.dst_x),
+        i32::from(trans.dst_y),
+        i32::from(geo.width),
+        i32::from(geo.height),
     ))
 }
 
@@ -571,7 +563,7 @@ fn read_wm_state(conn: &RustConnection, win: Window) -> (bool, bool) {
     let a = &host.atoms;
     if let Ok(Ok(reply)) = conn
         .get_property(false, win, a.net_wm_state, AtomEnum::ATOM, 0, 64)
-        .map(|c| c.reply())
+        .map(x11rb::cookie::Cookie::reply)
         && let Some(vals) = reply.value32()
     {
         let (mut fs, mut mv, mut mh) = (false, false, false);
@@ -585,14 +577,7 @@ fn read_wm_state(conn: &RustConnection, win: Window) -> (bool, bool) {
     (false, false)
 }
 
-fn geometric_fullscreen(conn: &RustConnection, root: Window, geom: Geom) -> bool {
-    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(|c| c.reply()) {
-        return geom.2 >= rgeo.width as i32 && geom.3 >= rgeo.height as i32;
-    }
-    false
-}
-
-/// An empty XShape input region: the window accepts no pointer events of its
+/// An empty `XShape` input region: the window accepts no pointer events of its
 /// own, so everything falls through to the app top-level below it.
 fn set_empty_input_region(conn: &RustConnection, window: Window) {
     let _ = conn.shape_rectangles(
@@ -605,11 +590,6 @@ fn set_empty_input_region(conn: &RustConnection, window: Window) {
         &[],
     );
     let _ = conn.flush();
-}
-
-fn overlay_mapped(conn: &RustConnection, win: Window) -> Option<bool> {
-    let r = conn.get_window_attributes(win).ok()?.reply().ok()?;
-    Some(r.map_state != x11rb::protocol::xproto::MapState::UNMAPPED)
 }
 
 /// Apply the FSM effects for one overlay. `Effect::Place` reasserts position +
@@ -692,8 +672,8 @@ impl GeoLoop {
         let fill = ConfigureWindowAux::new()
             .x(0)
             .y(0)
-            .width(fill_w as u32)
-            .height(fill_h as u32);
+            .width(fill_w.cast_unsigned())
+            .height(fill_h.cast_unsigned());
         let _ = conn.configure_window(video_host, &fill);
         if let Some(embed) = embed {
             let _ = conn.configure_window(embed, &fill);
@@ -725,7 +705,11 @@ impl GeoLoop {
             if observed.is_some() {
                 watch_window(conn, window, EventMask::STRUCTURE_NOTIFY);
             }
-            let observed_mapped = overlay_mapped(conn, window);
+            let observed_mapped = conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|r| r.map_state != x11rb::protocol::xproto::MapState::UNMAPPED);
 
             let shown = work
                 .visibility
@@ -741,7 +725,9 @@ impl GeoLoop {
                 let top = record.top_physical.max(0);
                 // Feed the actor the authoritative swapchain target in lockstep.
                 record.actor.resize(parent_geom.2, parent_geom.3 - top);
-                (top, record.external)
+                let external = record.external;
+                drop(g);
+                (top, external)
             };
 
             let mut state = work.fsm.get(&id).copied().unwrap_or(OverlayState {
@@ -773,13 +759,6 @@ impl GeoLoop {
     }
 }
 
-fn is_wm_delete(e: &ClientMessageEvent) -> bool {
-    let Some(host) = crate::x11_state::host() else {
-        return false;
-    };
-    e.type_ == host.atoms.wm_protocols && e.data.as_data32()[0] == host.atoms.wm_delete_window
-}
-
 /// Data layout: `[protocol, timestamp, lo, hi, _]`.
 fn parse_sync_request(e: &ClientMessageEvent) -> Option<(i32, u32)> {
     let host = crate::x11_state::host()?;
@@ -790,7 +769,7 @@ fn parse_sync_request(e: &ClientMessageEvent) -> Option<(i32, u32)> {
     if e.type_ != host.atoms.wm_protocols || data[0] != host.atoms.net_wm_sync_request {
         return None;
     }
-    Some((data[3] as i32, data[2]))
+    Some((data[3].cast_signed(), data[2]))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -827,7 +806,7 @@ impl GeoLoop {
         video_host: Window,
         root: Window,
         boot: PublishedParent,
-    ) -> GeoLoop {
+    ) -> Self {
         let watch_mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
         watch_window(&conn, parent, watch_mask);
         watch_window(&conn, video_host, EventMask::SUBSTRUCTURE_NOTIFY);
@@ -843,7 +822,7 @@ impl GeoLoop {
 
         let work = GeoWork::new(boot.scale, &boot);
 
-        GeoLoop {
+        Self {
             conn,
             work,
             parent,
@@ -886,7 +865,7 @@ impl GeoLoop {
         publish_applied(mark);
     }
 
-    fn on_event(&mut self, ev: Event) {
+    fn on_event(&mut self, ev: &Event) {
         let pending = handle_event(self, ev);
         self.raise_to(pending);
     }
@@ -942,7 +921,21 @@ impl Drop for GeoLoop {
     }
 }
 
-fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
+fn geometric_fullscreen(conn: &RustConnection, root: Window, geom: Geom) -> bool {
+    if let Ok(Ok(rgeo)) = conn.get_geometry(root).map(x11rb::cookie::Cookie::reply) {
+        return geom.2 >= i32::from(rgeo.width) && geom.3 >= i32::from(rgeo.height);
+    }
+    false
+}
+
+fn is_wm_delete(e: &ClientMessageEvent) -> bool {
+    let Some(host) = crate::x11_state::host() else {
+        return false;
+    };
+    e.type_ == host.atoms.wm_protocols && e.data.as_data32()[0] == host.atoms.wm_delete_window
+}
+
+fn handle_event(state: &mut GeoLoop, ev: &Event) -> Pending {
     let is_parentish = |w: Window| w == state.parent || w == state.frame;
     match ev {
         Event::CreateNotify(e) => {
@@ -1022,22 +1015,22 @@ fn handle_event(state: &mut GeoLoop, ev: Event) -> Pending {
             Pending::Idle
         }
         Event::ClientMessage(e) => {
-            if e.window == state.parent && is_wm_delete(&e) {
+            if e.window == state.parent && is_wm_delete(e) {
                 jfn_shutdown_initiate();
             } else if e.window == state.parent
-                && let Some((hi, lo)) = parse_sync_request(&e)
+                && let Some((hi, lo)) = parse_sync_request(e)
             {
                 state.work.latch_sync(hi, lo);
             }
             Pending::Idle
         }
         Event::XfixesSelectionNotify(e) => {
-            if e.owner != x11rb::NONE {
-                tracing::debug!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_DETECTED_MSG);
-                Pending::Restack
-            } else {
+            if e.owner == x11rb::NONE {
                 tracing::error!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_NOT_DETECTED_MSG);
                 Pending::Idle
+            } else {
+                tracing::debug!(target: "Platform", "{}", crate::lifecycle::COMPOSITOR_DETECTED_MSG);
+                Pending::Restack
             }
         }
         _ => Pending::Idle,
@@ -1048,7 +1041,7 @@ async fn drain_ready(source: &mut X11Source, state: &mut GeoLoop) -> Result<(), 
     loop {
         tokio::select! {
             biased;
-            ev = source.next() => state.on_event(ev?),
+            ev = source.next() => state.on_event(&ev?),
             () = std::future::ready(()) => return Ok(()),
         }
     }
@@ -1089,7 +1082,7 @@ fn geometry_thread_body(
                 ev = source.next() => {
                     let drained = match ev {
                         Ok(ev) => {
-                            state.on_event(ev);
+                            state.on_event(&ev);
                             drain_ready(&mut source, &mut state).await
                         }
                         Err(e) => Err(e),

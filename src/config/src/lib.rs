@@ -3,7 +3,7 @@ use jfn_platform_abi::{
 };
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ pub struct JfnWindowGeometry {
     pub maximized: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct SettingsData {
     server_url: String,
     hwdec: Hwdec,
@@ -42,35 +42,30 @@ struct SettingsData {
     log_level: String,
     device_name: String,
     window: JfnWindowGeometry,
+    chrome: Chrome,
     audio_exclusive: bool,
     disable_gpu_compositing: bool,
-    transparent_titlebar: bool,
     force_transcoding: bool,
-    window_decorations: Option<WindowDecorations>,
-    hide_scrollbar: bool,
-    close_to_tray: bool,
     theme: String,
 }
 
-impl Default for SettingsData {
+/// How the window's frame and the page's scrollbar are drawn, and whether
+/// closing the window hides it to the tray.
+#[derive(Clone, Debug)]
+struct Chrome {
+    transparent_titlebar: bool,
+    decorations: Option<WindowDecorations>,
+    hide_scrollbar: bool,
+    close_to_tray: bool,
+}
+
+impl Default for Chrome {
     fn default() -> Self {
         Self {
-            server_url: String::new(),
-            hwdec: Hwdec::default(),
-            audio_passthrough: String::new(),
-            audio_channels: String::new(),
-            volume_boost: String::new(),
-            log_level: String::new(),
-            device_name: String::new(),
-            window: JfnWindowGeometry::default(),
-            audio_exclusive: false,
-            disable_gpu_compositing: false,
             transparent_titlebar: true,
-            force_transcoding: false,
-            window_decorations: None,
+            decorations: None,
             hide_scrollbar: true,
             close_to_tray: false,
-            theme: String::new(),
         }
     }
 }
@@ -136,7 +131,6 @@ struct SettingsFile {
 
     #[serde(
         deserialize_with = "lenient_decorations",
-        serialize_with = "serialize_decorations",
         skip_serializing_if = "Option::is_none"
     )]
     window_decorations: Option<WindowDecorations>,
@@ -173,20 +167,6 @@ where
 {
     let name: Option<String> = lenient(deserializer)?;
     Ok(name.as_deref().and_then(WindowDecorations::parse))
-}
-
-/// Emits the wire literal from `WindowDecorations::as_str`.
-fn serialize_decorations<S>(
-    value: &Option<WindowDecorations>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match value {
-        Some(d) => serializer.serialize_str(d.as_str()),
-        None => serializer.serialize_none(),
-    }
 }
 
 /// The settings blob the web UI parses. `windowDecorations` is absent:
@@ -296,19 +276,19 @@ impl SettingsData {
             self.disable_gpu_compositing = v;
         }
         if let Some(v) = file.transparent_titlebar {
-            self.transparent_titlebar = v;
+            self.chrome.transparent_titlebar = v;
         }
         if let Some(v) = file.force_transcoding {
             self.force_transcoding = v;
         }
         if let Some(v) = file.window_decorations {
-            self.window_decorations = Some(v);
+            self.chrome.decorations = Some(v);
         }
         if let Some(v) = file.hide_scrollbar {
-            self.hide_scrollbar = v;
+            self.chrome.hide_scrollbar = v;
         }
         if let Some(v) = file.close_to_tray {
-            self.close_to_tray = v;
+            self.chrome.close_to_tray = v;
         }
         if let Some(v) = file.theme {
             self.theme = v;
@@ -338,12 +318,12 @@ impl SettingsData {
             audio_channels: (!self.audio_channels.is_empty()).then(|| self.audio_channels.clone()),
             volume_boost: is_boosting(&self.volume_boost).then(|| self.volume_boost.clone()),
             disable_gpu_compositing: self.disable_gpu_compositing.then_some(true),
-            transparent_titlebar: (!self.transparent_titlebar).then_some(false),
+            transparent_titlebar: (!self.chrome.transparent_titlebar).then_some(false),
             log_level: (!self.log_level.is_empty()).then(|| self.log_level.clone()),
             force_transcoding: self.force_transcoding.then_some(true),
-            window_decorations: self.window_decorations,
-            hide_scrollbar: (!self.hide_scrollbar).then_some(false),
-            close_to_tray: self.close_to_tray.then_some(true),
+            window_decorations: self.chrome.decorations,
+            hide_scrollbar: (!self.chrome.hide_scrollbar).then_some(false),
+            close_to_tray: self.chrome.close_to_tray.then_some(true),
             theme: (!self.theme.is_empty()).then(|| self.theme.clone()),
             device_name: (!self.device_name.is_empty()).then(|| self.device_name.clone()),
         }
@@ -358,10 +338,10 @@ impl SettingsData {
             audio_channels: (!self.audio_channels.is_empty())
                 .then_some(self.audio_channels.as_str()),
             disable_gpu_compositing: self.disable_gpu_compositing.then_some(true),
-            transparent_titlebar: (!self.transparent_titlebar).then_some(false),
+            transparent_titlebar: (!self.chrome.transparent_titlebar).then_some(false),
             log_level: (!self.log_level.is_empty()).then_some(self.log_level.as_str()),
             force_transcoding: self.force_transcoding,
-            hide_scrollbar: self.hide_scrollbar,
+            hide_scrollbar: self.chrome.hide_scrollbar,
             device_name: (!self.device_name.is_empty()).then_some(self.device_name.as_str()),
             device_name_default: default_device_name(),
             hwdec_options: hwdec_options(),
@@ -470,6 +450,7 @@ pub fn settings_init(path: &Path) {
 
 /// Load settings from the configured path. Missing keys keep their defaults.
 /// Returns false if the file is missing or contains invalid JSON.
+#[must_use]
 pub fn settings_load() -> bool {
     let mut st = state().lock();
     let path = st.path.clone();
@@ -484,6 +465,7 @@ pub fn settings_load() -> bool {
 }
 
 /// Serialize current state and atomically write to the configured path.
+#[must_use]
 pub fn settings_save() -> bool {
     let (path, snap) = {
         let st = state().lock();
@@ -492,7 +474,9 @@ pub fn settings_save() -> bool {
     save_data(&path, &snap)
 }
 
-/// Snapshot current state and hand it to the background save worker. Repeated
+/// Snapshot current state and hand it to the background save worker.
+///
+/// Repeated
 /// calls coalesce: only the most recent snapshot is written. The worker is
 /// started lazily on the first call. After [`settings_shutdown_save_worker`]
 /// this becomes a no-op.
@@ -525,6 +509,9 @@ pub fn settings_save_async() {
 
 /// Stop the background save worker after draining any pending write. Safe to
 /// call if the worker was never started; safe to call multiple times.
+///
+/// # Errors
+/// Fails with the panic of the save worker thread.
 pub fn settings_shutdown_save_worker() -> thread::Result<()> {
     let Some(w) = SAVE_WORKER.get() else {
         return Ok(());
@@ -561,6 +548,7 @@ macro_rules! bool_accessors {
 
 string_accessors!(server_url, set_server_url, server_url);
 
+#[must_use]
 pub fn hwdec() -> Hwdec {
     state().lock().data.hwdec
 }
@@ -575,6 +563,7 @@ string_accessors!(theme, set_theme, theme);
 
 /// What the volume slider's 100% maps to at mpv. Empty, unity and garbage all
 /// fall back to 1.
+#[must_use]
 pub fn volume_scale() -> f64 {
     scale_of(&volume_boost())
 }
@@ -587,11 +576,12 @@ fn scale_of(boost: &str) -> f64 {
 }
 string_accessors!(log_level, set_log_level, log_level);
 
+#[must_use]
 pub fn device_name() -> String {
     state().lock().data.device_name.clone()
 }
 
-/// Clamp to the server's 64-byte DeviceName column, never splitting a
+/// Clamp to the server's 64-byte `DeviceName` column, never splitting a
 /// character.
 fn truncate_device_name(s: &mut String) {
     if s.len() <= DEVICE_NAME_MAX {
@@ -605,6 +595,7 @@ fn truncate_device_name(s: &mut String) {
 }
 
 #[cfg(unix)]
+#[must_use]
 pub fn default_device_name() -> String {
     let mut s = gethostname::gethostname().to_string_lossy().into_owned();
     truncate_device_name(&mut s);
@@ -618,8 +609,10 @@ pub fn default_device_name() -> String {
     s
 }
 
-/// Setter for device_name. Trims and collapses whitespace, truncates to the
-/// server's 64-char DeviceName column limit, and clears the override when the
+/// Setter for `device_name`.
+///
+/// Trims and collapses whitespace, truncates to the
+/// server's 64-char `DeviceName` column limit, and clears the override when the
 /// result matches `platform_default` (so hostname changes propagate
 /// automatically on the next launch).
 pub fn set_device_name(raw: &str, platform_default: &str) {
@@ -633,41 +626,65 @@ bool_accessors!(
     set_disable_gpu_compositing,
     disable_gpu_compositing
 );
-bool_accessors!(
-    transparent_titlebar,
-    set_transparent_titlebar,
-    transparent_titlebar
-);
+#[must_use]
+pub fn transparent_titlebar() -> bool {
+    state().lock().data.chrome.transparent_titlebar
+}
+
+pub fn set_transparent_titlebar(v: bool) {
+    state().lock().data.chrome.transparent_titlebar = v;
+}
 bool_accessors!(force_transcoding, set_force_transcoding, force_transcoding);
 /// The user's explicit decoration choice, unresolved; `None` when unset.
+#[must_use]
 pub fn configured_window_decorations() -> Option<WindowDecorations> {
-    state().lock().data.window_decorations
+    state().lock().data.chrome.decorations
 }
 
 /// Browser-process only: falls back to the installed `Platform`, which panics
 /// if absent.
+#[must_use]
 pub fn window_decorations_mode() -> WindowDecorations {
-    let configured = state().lock().data.window_decorations;
+    let configured = state().lock().data.chrome.decorations;
     jfn_platform_abi::resolve_window_decorations(configured)
 }
 
+#[must_use]
 pub fn window_decorations() -> String {
     window_decorations_mode().as_str().to_string()
 }
 pub fn set_window_decorations(v: Option<&str>) {
-    state().lock().data.window_decorations = v.and_then(WindowDecorations::parse);
+    state().lock().data.chrome.decorations = v.and_then(WindowDecorations::parse);
 }
 
 /// True when the app draws its own (client-side) titlebar.
+#[must_use]
 pub fn client_side_decorations() -> bool {
     window_decorations_mode() == WindowDecorations::Csd
 }
+#[must_use]
 pub fn titlebar_theme_color() -> bool {
     window_decorations_mode() == WindowDecorations::ServerThemed
 }
-bool_accessors!(hide_scrollbar, set_hide_scrollbar, hide_scrollbar);
-bool_accessors!(close_to_tray, set_close_to_tray, close_to_tray);
+#[must_use]
+pub fn hide_scrollbar() -> bool {
+    state().lock().data.chrome.hide_scrollbar
+}
 
+pub fn set_hide_scrollbar(v: bool) {
+    state().lock().data.chrome.hide_scrollbar = v;
+}
+
+#[must_use]
+pub fn close_to_tray() -> bool {
+    state().lock().data.chrome.close_to_tray
+}
+
+pub fn set_close_to_tray(v: bool) {
+    state().lock().data.chrome.close_to_tray = v;
+}
+
+#[must_use]
 pub fn window_geometry() -> JfnWindowGeometry {
     state().lock().data.window.clone()
 }
@@ -676,6 +693,7 @@ pub fn set_window_geometry(g: JfnWindowGeometry) {
     state().lock().data.window = g;
 }
 
+#[must_use]
 pub fn cli_json() -> String {
     let snap = state().lock().data.clone();
     snap.cli_json()
@@ -722,7 +740,7 @@ mod tests {
     fn keys(json: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut depth = 0usize;
-        let mut chars = json.chars().peekable();
+        let mut chars = json.chars();
         let mut current = String::new();
         let mut in_string = false;
         while let Some(c) = chars.next() {
@@ -782,13 +800,15 @@ mod tests {
                 )),
                 maximized: true,
             },
+            chrome: super::Chrome {
+                transparent_titlebar: false,
+                decorations: Some(WindowDecorations::ServerThemed),
+                hide_scrollbar: false,
+                close_to_tray: true,
+            },
             audio_exclusive: true,
             disable_gpu_compositing: true,
-            transparent_titlebar: false,
             force_transcoding: true,
-            window_decorations: Some(WindowDecorations::ServerThemed),
-            hide_scrollbar: false,
-            close_to_tray: true,
             theme: "catppuccin-mocha".into(),
         };
         let text = serde_json::to_string(&data.to_file()).expect("serializes");
@@ -868,12 +888,19 @@ mod tests {
 
     #[test]
     fn close_to_tray_defaults_off_and_round_trips() {
-        assert!(!SettingsData::default().close_to_tray);
-        assert!(loaded(r#"{"closeToTray":true}"#).close_to_tray);
-        assert!(!loaded(r#"{"serverUrl":"http://host"}"#).close_to_tray);
+        assert!(!SettingsData::default().chrome.close_to_tray);
+        assert!(loaded(r#"{"closeToTray":true}"#).chrome.close_to_tray);
+        assert!(
+            !loaded(r#"{"serverUrl":"http://host"}"#)
+                .chrome
+                .close_to_tray
+        );
 
         let data = SettingsData {
-            close_to_tray: true,
+            chrome: super::Chrome {
+                close_to_tray: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let text = serde_json::to_string(&data.to_file()).expect("serializes");
@@ -884,23 +911,23 @@ mod tests {
     fn absent_keys_leave_defaults() {
         let data = loaded(r#"{"serverUrl":"http://host"}"#);
         assert_eq!(data.server_url, "http://host");
-        assert!(data.transparent_titlebar);
-        assert!(data.hide_scrollbar);
+        assert!(data.chrome.transparent_titlebar);
+        assert!(data.chrome.hide_scrollbar);
         assert_eq!(data.window.placement, None);
     }
 
     #[test]
     fn transparent_titlebar_false_round_trips_and_true_is_omitted() {
         let false_data = loaded(r#"{"transparentTitlebar":false}"#);
-        assert!(!false_data.transparent_titlebar);
+        assert!(!false_data.chrome.transparent_titlebar);
         let false_json = serde_json::to_string(&false_data.to_file()).expect("serializes");
         assert!(false_json.contains(r#""transparentTitlebar":false"#));
-        assert!(!loaded(&false_json).transparent_titlebar);
+        assert!(!loaded(&false_json).chrome.transparent_titlebar);
 
         let true_json =
             serde_json::to_string(&SettingsData::default().to_file()).expect("serializes");
         assert!(!true_json.contains("transparentTitlebar"));
-        assert!(loaded(&true_json).transparent_titlebar);
+        assert!(loaded(&true_json).chrome.transparent_titlebar);
     }
 
     #[test]
@@ -910,7 +937,7 @@ mod tests {
             r#""serverUrl":"http://host","hideScrollbar":7}"#,
         ));
         assert_eq!(data.window.physical, None);
-        assert!(data.hide_scrollbar);
+        assert!(data.chrome.hide_scrollbar);
         assert_eq!(data.server_url, "http://host");
     }
 
@@ -1002,7 +1029,7 @@ mod tests {
     #[test]
     fn unknown_keys_and_unknown_decorations_are_ignored() {
         let data = loaded(r#"{"nope":1,"windowDecorations":"fancy","serverUrl":"u"}"#);
-        assert_eq!(data.window_decorations, None);
+        assert_eq!(data.chrome.decorations, None);
         assert_eq!(data.server_url, "u");
     }
 
@@ -1021,7 +1048,10 @@ mod tests {
     #[test]
     fn cli_json_emits_the_web_ui_contract() {
         let data = SettingsData {
-            transparent_titlebar: false,
+            chrome: super::Chrome {
+                transparent_titlebar: false,
+                ..super::Chrome::default()
+            },
             device_name: "box".into(),
             ..SettingsData::default()
         };
@@ -1094,7 +1124,7 @@ mod tests {
 
     #[test]
     fn clears_override_when_whitespace_padded_default() {
-        let padded = format!("  {}  ", PLATFORM);
+        let padded = format!("  {PLATFORM}  ");
         assert_eq!(normalize_device_name(&padded, PLATFORM), "");
     }
 }

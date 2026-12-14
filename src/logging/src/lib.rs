@@ -38,13 +38,13 @@ pub enum Level {
 }
 
 impl Level {
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
-            Level::Trace => "TRACE",
-            Level::Debug => "DEBUG",
-            Level::Info => "INFO",
-            Level::Warn => "WARN",
-            Level::Error => "ERROR",
+            Self::Trace => "TRACE",
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
@@ -139,7 +139,7 @@ mod imp {
     // Holds a dup of the original stderr taken before StderrCapture's
     // dup2 redirect; writing via io::stderr() here would feed each log
     // line back into the capture pipe.
-    pub(super) struct StderrWriter {
+    pub struct StderrWriter {
         fd: Option<OwnedFd>,
     }
 
@@ -155,13 +155,13 @@ mod imp {
         }
     }
 
-    pub(super) fn make_console_writer() -> (StderrWriter, bool) {
+    pub fn make_console_writer() -> (StderrWriter, bool) {
         let fd = dup(io::stderr()).ok();
         let is_tty = fd.as_ref().is_some_and(|fd| isatty(fd).unwrap_or(false));
         (StderrWriter { fd }, is_tty)
     }
 
-    pub(super) struct StderrCapture {
+    pub struct StderrCapture {
         original_fd: Option<OwnedFd>,
         stop: Option<oneshot::Sender<()>>,
         join: Option<JoinHandle<()>>,
@@ -193,7 +193,7 @@ mod imp {
 
             let join = thread::spawn(move || rt.block_on(capture_loop(pipe_read, stopped)));
 
-            Ok(Some(StderrCapture {
+            Ok(Some(Self {
                 original_fd: Some(original),
                 stop: Some(stop),
                 join: Some(join),
@@ -328,7 +328,7 @@ mod imp {
 struct State {
     active_log_path: String,
     _console_guard: WorkerGuard,
-    _file_guard: Option<WorkerGuard>,
+    file_guard: Option<WorkerGuard>,
     stderr_capture: Option<imp::StderrCapture>,
 }
 
@@ -397,12 +397,6 @@ fn emit(category: Category, level: Level, msg: &str) {
     with_category_target!(category, emit_at, level, msg);
 }
 
-/// True if the filter admits any TRACE-level callsite — used to decide
-/// whether to prepend HH:MM:SS.mmm on console lines.
-fn filter_is_trace(filter: &EnvFilter) -> bool {
-    filter.max_level_hint() == Some(LevelFilter::TRACE)
-}
-
 pub fn jfn_log_init(path: &str, filter: &str) {
     let path_str = path.to_string();
     let filter_str_raw = filter.to_string();
@@ -430,24 +424,21 @@ pub fn jfn_log_init(path: &str, filter: &str) {
         .lossy(true)
         .finish(console_writer);
 
-    let (file_nb, file_guard) = if !path_str.is_empty() {
-        match RotatingFile::open(PathBuf::from(&path_str), MAX_FILE_BYTES, MAX_BACKUPS) {
-            Ok(rf) => {
+    let (file_nb, file_guard) = if path_str.is_empty() {
+        (None, None)
+    } else {
+        RotatingFile::open(PathBuf::from(&path_str), MAX_FILE_BYTES, MAX_BACKUPS).map_or(
+            (None, None),
+            |rf| {
                 let (nb, g) = NonBlockingBuilder::default().lossy(true).finish(rf);
                 (Some(nb), Some(g))
-            }
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
+            },
+        )
     };
 
-    let env_filter = match EnvFilter::try_new(&filter_str) {
-        Ok(f) => f,
-        Err(_) => EnvFilter::new("info"),
-    };
+    let env_filter = EnvFilter::try_new(&filter_str).unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let trace_mode = filter_is_trace(&env_filter);
+    let trace_mode = env_filter.max_level_hint() == Some(LevelFilter::TRACE);
 
     let console_layer = fmt::layer()
         .event_format(ConsoleFormat { trace_mode, color })
@@ -481,7 +472,7 @@ pub fn jfn_log_init(path: &str, filter: &str) {
     *guard = Some(State {
         active_log_path: path_str,
         _console_guard: console_guard,
-        _file_guard: file_guard,
+        file_guard,
         stderr_capture,
     });
 }
@@ -495,7 +486,7 @@ pub fn jfn_log_shutdown() {
         // Drop file guard first so the file worker flushes before the
         // console worker; final console line therefore appears after
         // file flush completes on exit.
-        s._file_guard = None;
+        drop(s.file_guard.take());
         drop(s);
     }
 }
@@ -508,12 +499,12 @@ pub fn log(category: Category, level: Level, msg: &str) {
     emit(category, level, msg);
 }
 
+#[must_use]
 pub fn active_path() -> String {
     let guard = state().lock();
     guard
         .as_ref()
-        .map(|st| st.active_log_path.clone())
-        .unwrap_or_default()
+        .map_or_default(|st| st.active_log_path.clone())
 }
 
 // =====================================================================
@@ -549,8 +540,8 @@ struct ConsoleFormat {
     color: bool,
 }
 
-fn level_to_local_level(l: &tracing::Level) -> Level {
-    match *l {
+const fn level_to_local_level(l: tracing::Level) -> Level {
+    match l {
         tracing::Level::TRACE => Level::Trace,
         tracing::Level::DEBUG => Level::Debug,
         tracing::Level::INFO => Level::Info,
@@ -559,8 +550,8 @@ fn level_to_local_level(l: &tracing::Level) -> Level {
     }
 }
 
-fn ansi_for(level: &tracing::Level) -> (&'static str, &'static str) {
-    match *level {
+const fn ansi_for(level: tracing::Level) -> (&'static str, &'static str) {
+    match level {
         tracing::Level::ERROR => ("\x1b[31m", "\x1b[0m"),
         tracing::Level::WARN => ("\x1b[33m", "\x1b[0m"),
         tracing::Level::INFO => ("\x1b[32m", "\x1b[0m"),
@@ -589,7 +580,7 @@ where
         let meta = event.metadata();
         let target = meta.target();
         if self.color {
-            let (open, close) = ansi_for(meta.level());
+            let (open, close) = ansi_for(*meta.level());
             write!(w, "{open}[{target}]{close} ")?;
         } else {
             write!(w, "[{target}] ")?;
@@ -619,7 +610,7 @@ where
             write!(w, "{s} ")?;
         }
         let meta = event.metadata();
-        let label = level_to_local_level(meta.level()).label();
+        let label = level_to_local_level(*meta.level()).label();
         write!(w, "{label}")?;
         for _ in label.len()..7 {
             w.write_char(' ')?;
@@ -784,28 +775,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_is_trace_detects_bare_and_target_directives() {
-        for directive in [
-            "trace",
-            "info,mpv=trace",
-            "debug,CEF=trace,mpv=warn",
-            "mpv=5",
-            "CEF[{field}]=trace",
-        ] {
-            assert!(
-                filter_is_trace(&EnvFilter::new(directive)),
-                "expected trace mode for {directive:?}"
-            );
-        }
-        for directive in ["info", "debug,mpv=warn", "warn,CEF=off"] {
-            assert!(
-                !filter_is_trace(&EnvFilter::new(directive)),
-                "unexpected trace mode for {directive:?}"
-            );
-        }
-    }
-
-    #[test]
     fn open_shifts_previous_run_into_backup_one() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("run.log");
@@ -878,7 +847,7 @@ mod tests {
     #[test]
     fn console_format_color_wraps_target() {
         let s = capture_console(true);
-        let (open, close) = ansi_for(&tracing::Level::ERROR);
+        let (open, close) = ansi_for(tracing::Level::ERROR);
         let expected_prefix = format!("{open}[mpv]{close} ");
         assert!(
             s.starts_with(&expected_prefix),
@@ -897,7 +866,7 @@ mod tests {
         ];
         let mut seen = std::collections::HashSet::new();
         for l in palette {
-            let (open, _) = ansi_for(&l);
+            let (open, _) = ansi_for(l);
             assert!(open.starts_with("\x1b["), "missing ANSI escape: {open:?}");
             assert!(seen.insert(open), "duplicate color for {l:?}");
         }

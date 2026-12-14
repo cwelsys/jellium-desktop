@@ -1,4 +1,6 @@
-//! Window-visibility sink. Video and window visibility interact in two
+//! Window-visibility sink.
+//!
+//! Video and window visibility interact in two
 //! directions, and both need mpv's own view of playback rather than a JS
 //! round-trip: hiding pauses video (the query here answers whether there is
 //! any to pause), and video resuming from anywhere — MPRIS, a media key, the

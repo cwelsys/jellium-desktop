@@ -39,14 +39,6 @@ pub fn set_cache_dir_override(path: PathBuf) {
     overrides().cache_dir = Some(path);
 }
 
-fn config_override() -> Option<PathBuf> {
-    overrides().config_dir.clone()
-}
-
-fn cache_override() -> Option<PathBuf> {
-    overrides().cache_dir.clone()
-}
-
 #[cfg(not(windows))]
 fn env_or(var: &str, fallback: &str) -> String {
     match std::env::var(var) {
@@ -65,8 +57,11 @@ fn ensure(path: PathBuf) -> PathBuf {
     path
 }
 
+/// # Errors
+/// Fails when the temporary file cannot be created, written, synced or
+/// renamed over `path`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -75,8 +70,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `Ok(false)` means another process won the race and created `path` first.
+///
+/// # Errors
+/// Fails when the temporary file cannot be created, written or synced, or
+/// the rename fails for any reason other than `path` already existing.
 pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -87,28 +86,37 @@ pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
+#[must_use]
 pub fn config_dir() -> PathBuf {
-    if let Some(path) = config_override() {
+    let overridden = overrides().config_dir.clone();
+    if let Some(path) = overridden {
         return ensure(path);
     }
     ensure(imp::config_base().join(APP_DIR_NAME))
 }
 
+#[must_use]
 pub fn cache_dir() -> PathBuf {
-    if let Some(path) = cache_override() {
+    let overridden = overrides().cache_dir.clone();
+    if let Some(path) = overridden {
         return ensure(path);
     }
     ensure(imp::cache_base().join(APP_DIR_NAME))
 }
 
+#[must_use]
 pub fn log_dir() -> PathBuf {
     ensure(imp::log_dir_path())
 }
 
+#[must_use]
 pub fn mpv_home() -> PathBuf {
     ensure(config_dir().join("mpv"))
 }
 
+/// # Errors
+/// Fails when `XDG_RUNTIME_DIR` is unset and the `/tmp` fallback cannot be
+/// created or is not a private directory owned by this user.
 #[cfg(unix)]
 pub fn runtime_dir() -> io::Result<PathBuf> {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -145,6 +153,8 @@ fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// # Errors
+/// On Unix, fails when [`runtime_dir`] fails.
 pub fn instance_listener_path(id: impl std::fmt::Display) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {
@@ -156,6 +166,7 @@ pub fn instance_listener_path(id: impl std::fmt::Display) -> io::Result<PathBuf>
     }
 }
 
+#[must_use]
 pub fn log_path() -> PathBuf {
     log_dir().join(LOG_FILE_NAME)
 }

@@ -4,12 +4,10 @@
 //! `{base}/System/Info/Public` confirms a Jellyfin server. Travelling over
 //! CEF keeps Chromium's proxy and TLS-trust configuration applied to it.
 
+use crate::cef_object::CefObject;
 use cef::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
-
-use cef::rc::Rc;
-use cef::wrap_task;
 
 use jfn_jellyfin::{extract_base_url, is_valid_public_info, normalize_input};
 
@@ -34,7 +32,7 @@ struct ProbeState {
     session: Arc<crate::runtime::Session>,
 }
 
-pub(crate) struct Probe {
+pub struct Probe {
     state: Arc<Mutex<ProbeState>>,
 }
 
@@ -43,13 +41,13 @@ impl Probe {
     /// base URL of the Jellyfin server it resolves to, or with `None` when it
     /// resolves to none.
     ///
-    /// Callable from any thread: the request is built inside a posted TID_UI
+    /// Callable from any thread: the request is built inside a posted `TID_UI`
     /// task, because `CefURLRequest::Create` is UI-thread-only.
     pub(crate) fn start(
-        session: Arc<crate::runtime::Session>,
+        session: &Arc<crate::runtime::Session>,
         url: &str,
         on_done: ProbeCallback,
-    ) -> Probe {
+    ) -> Self {
         let (disconnected, owner) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(ProbeState {
             _owner: owner,
@@ -60,12 +58,15 @@ impl Probe {
             callback: Some(on_done),
             active: None,
             cancelled: false,
-            session: Arc::clone(&session),
+            session: Arc::clone(session),
         }));
         let accepted = session
             .dispatch(|| {
                 session.track_producer(disconnected);
-                let mut task = StartTask::new(Arc::clone(&state));
+                let mut task = cef::Task::new(StartTask {
+                    state: Arc::clone(&state),
+                    cef: CefObject::default(),
+                });
                 crate::ui_task::post_ui(&mut task).is_ok()
             })
             .unwrap_or(false);
@@ -76,10 +77,10 @@ impl Probe {
                 session.dispatch(|| callback(None));
             }
         }
-        Probe { state }
+        Self { state }
     }
 
-    /// Aborts the in-flight request on TID_UI; `on_done` never fires
+    /// Aborts the in-flight request on `TID_UI`; `on_done` never fires
     /// afterwards, including when the request had not been built yet.
     /// Called by the session's UI drain barrier, before releasing native CEF.
     pub(crate) fn cancel_on_ui(self) {
@@ -92,7 +93,7 @@ impl Probe {
     }
 }
 
-/// Builds the HEAD request on TID_UI and publishes its handle.
+/// Builds the HEAD request on `TID_UI` and publishes its handle.
 fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
     let head_url = {
         let st = state.lock();
@@ -101,7 +102,10 @@ fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
         }
         st.url.clone()
     };
-    let client = JfnServerProbeClient::new(Arc::clone(state));
+    let client = cef::UrlrequestClient::new(JfnServerProbeClient {
+        state: Arc::clone(state),
+        cef: CefObject::default(),
+    });
     let request = make_request("HEAD", &head_url, client);
     let mut st = state.lock();
     if st.cancelled || !st.session.is_active() {
@@ -110,18 +114,17 @@ fn start_on_ui(state: &Arc<Mutex<ProbeState>>) {
         }
         return;
     }
-    match request {
-        Some(r) => st.active = Some(r),
-        None => {
-            jfn_logging::log(
-                jfn_logging::Category::Cef,
-                jfn_logging::Level::Warn,
-                "server probe: CefURLRequest::Create returned null",
-            );
-            if let Some(f) = st.callback.take() {
-                drop(st);
-                f(None);
-            }
+    if let Some(r) = request {
+        st.active = Some(r);
+    } else {
+        jfn_logging::log(
+            jfn_logging::Category::Cef,
+            jfn_logging::Level::Warn,
+            "server probe: CefURLRequest::Create returned null",
+        );
+        if let Some(f) = st.callback.take() {
+            drop(st);
+            f(None);
         }
     }
 }
@@ -133,15 +136,32 @@ fn cancel_on_ui(state: &Arc<Mutex<ProbeState>>) {
     }
 }
 
-wrap_task! {
-    struct StartTask {
-        state: Arc<Mutex<ProbeState>>,
+#[derive(Clone)]
+struct StartTask {
+    state: Arc<Mutex<ProbeState>>,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for StartTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
-    impl Task {
-        fn execute(&self) {
-            let session = Arc::clone(&self.state.lock().session);
-            session.dispatch(|| start_on_ui(&self.state));
-        }
+}
+
+impl cef::rc::Rc for StartTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for StartTask {
+    fn execute(&self) {
+        let session = Arc::clone(&self.state.lock().session);
+        session.dispatch(|| start_on_ui(&self.state));
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }
 
@@ -169,9 +189,12 @@ fn on_complete(state: &Arc<Mutex<ProbeState>>, request: &Urlrequest) {
             st.base = extract_base_url(&resolved).to_string();
             st.phase = Phase::Get;
             let next_url = format!("{}/System/Info/Public", st.base);
-            let client = JfnServerProbeClient::new(Arc::clone(state));
+            let client = cef::UrlrequestClient::new(JfnServerProbeClient {
+                state: Arc::clone(state),
+                cef: CefObject::default(),
+            });
             let next = make_request("GET", &next_url, client);
-            st.active = next.clone();
+            st.active.clone_from(&next);
             next
         } else {
             None
@@ -195,6 +218,7 @@ fn on_complete(state: &Arc<Mutex<ProbeState>>, request: &Urlrequest) {
         let base = st.base.clone();
         st.active = None;
         let cb = st.callback.take();
+        drop(st);
         (ok, base, cb)
     };
     if let Some(f) = cb {
@@ -211,28 +235,44 @@ fn make_request(method: &str, url: &str, client: UrlrequestClient) -> Option<Url
     urlrequest_create(Some(&mut req_arg), Some(&mut client_arg), None)
 }
 
-cef::wrap_urlrequest_client! {
-    struct JfnServerProbeClient {
-        state: Arc<Mutex<ProbeState>>,
+#[derive(Clone)]
+struct JfnServerProbeClient {
+    state: Arc<Mutex<ProbeState>>,
+    cef: CefObject<cef::sys::_cef_urlrequest_client_t, Self>,
+}
+
+impl cef::WrapUrlrequestClient for JfnServerProbeClient {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_urlrequest_client_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for JfnServerProbeClient {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplUrlrequestClient for JfnServerProbeClient {
+    fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
+        let Some(req) = request else { return };
+        let session = Arc::clone(&self.state.lock().session);
+        session.dispatch(|| on_complete(&self.state, req));
+    }
+    fn on_download_data(
+        &self,
+        _request: Option<&mut Urlrequest>,
+        data: *const u8,
+        data_length: usize,
+    ) {
+        let mut st = self.state.lock();
+        if st.phase == Phase::Get && !data.is_null() && data_length > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(data, data_length) };
+            st.body.extend_from_slice(slice);
+        }
     }
 
-    impl UrlrequestClient {
-        fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
-            let Some(req) = request else { return };
-            let session = Arc::clone(&self.state.lock().session);
-            session.dispatch(|| on_complete(&self.state, req));
-        }
-        fn on_download_data(
-            &self,
-            _request: Option<&mut Urlrequest>,
-            data: *const u8,
-            data_length: usize,
-        ) {
-            let mut st = self.state.lock();
-            if st.phase == Phase::Get && !data.is_null() && data_length > 0 {
-                let slice = unsafe { std::slice::from_raw_parts(data, data_length) };
-                st.body.extend_from_slice(slice);
-            }
-        }
+    fn get_raw(&self) -> *mut cef::sys::_cef_urlrequest_client_t {
+        self.cef.raw()
     }
 }

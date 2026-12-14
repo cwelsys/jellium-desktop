@@ -34,10 +34,8 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
-use actor::{Actor, Channel, Work};
-use jfn_platform_abi::{
-    Plane, SurfaceHandle, SurfacePlacement, SurfaceSize, Visibility, WindowStateError,
-};
+use actor::{Actor, Channel, Input};
+use jfn_platform_abi::{SurfaceHandle, SurfaceSize, WindowStateError};
 
 /// Application policy injected by the process composition root.
 #[derive(Clone, Copy)]
@@ -49,7 +47,9 @@ pub struct ApplicationActions {
     ) -> Result<(), jfn_platform_abi::MenuOpenError>,
 }
 
-/// Owns its surface and actor. [`Shell::shutdown`] stops the actor within a
+/// Owns its surface and actor.
+///
+/// [`Shell::shutdown`] stops the actor within a
 /// bound and frees the surface. Drop cannot wait: it requests the stop and
 /// pins the platform lease, as any unconfirmed termination does, instead of
 /// allowing native destruction.
@@ -72,6 +72,12 @@ pub use actor::{JoinOutcome as ShutdownOutcome, LoopStartError};
 #[must_use = "the application must choose how to handle renderer readiness"]
 pub struct Readiness(oneshot::Receiver<Result<(), LoopStartError>>);
 impl Readiness {
+    /// Waits, at most `timeout`, for the renderer to report that it can present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadinessError`] when the renderer failed to start, the
+    /// report channel closed, or the timeout elapsed.
     pub async fn wait(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
@@ -110,22 +116,16 @@ pub enum ReadinessError {
 pub enum StartError {
     #[error("shell surface allocation failed")]
     SurfaceAllocation,
-    #[error("shell receiver has already been claimed")]
-    ReceiverUnavailable,
     #[error("shell startup has already been claimed")]
     StartupAlreadyClaimed,
     #[error("shell thread could not start: {0}")]
     Thread(#[from] std::io::Error),
-    #[error("shell overlay stacking: {0}")]
-    Stack(#[from] jfn_platform_abi::StackError),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShellShutdownError {
     #[error("shell termination unconfirmed: {0:?}")]
     Unterminated(ShutdownOutcome),
-    #[error("shell overlay unstacking: {0}")]
-    Unstacked(#[from] jfn_platform_abi::StackError),
     #[error("shell overlay surface: {0}")]
     Surface(#[from] jfn_platform_abi::DetachError),
 }
@@ -152,15 +152,21 @@ pub(crate) fn publish_no_overlay() {
     ));
 }
 
-/// Allocates the shell overlay surface, claims it for direct presentation,
-/// installs the shell input sink, the about handler and the decorations
-/// listener, and spawns the render actor, which draws on `gpu`, the process's
-/// GPU device.
+/// Allocates the shell overlay surface and claims it for direct presentation.
+///
+/// It also installs the shell input sink, the about handler and the
+/// decorations listener, and spawns the render actor, which draws on `gpu`,
+/// the process's GPU device.
 ///
 /// Returns ownership of the actor and surface, or a synchronous startup failure.
 /// The returned readiness receiver reports renderer startup independently of
 /// surface and thread acquisition. The application chooses its failure policy.
 /// Must run after `Platform::init` and before `CefInitialize`.
+///
+/// # Errors
+///
+/// Returns a [`StartError`] when startup was already claimed or the surface,
+/// the input sink or the render actor cannot be set up.
 pub async fn shell_start(
     platform: &jfn_platform_abi::PlatformRuntime,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
@@ -172,12 +178,10 @@ pub async fn shell_start(
         .set(())
         .map_err(|()| StartError::StartupAlreadyClaimed)?;
 
-    let plat = platform.platform();
-    let surface = plat.alloc_surface(Visibility::Hidden, SurfacePlacement::Window);
-    if surface == SurfaceHandle::NONE {
+    let Ok(surface) = platform.platform().alloc_shell_overlay() else {
         publish_no_overlay();
         return Err(StartError::SurfaceAllocation);
-    }
+    };
     let mut shell = Shell {
         actor: None,
         surface,
@@ -214,7 +218,6 @@ fn attach(
 ) -> Result<Readiness, StartError> {
     let plat = platform.platform();
     let surface = shell.surface;
-    jfn_platform_abi::stack::occupy(Plane::ShellOverlay, surface)?;
     *SURFACE.lock() = Some(surface);
 
     // Declares that we present to it ourselves: from here the backend attaches
@@ -236,10 +239,13 @@ fn attach(
 
     let refresh = jfn_gpu_paint::refresh::subscribe(refresh_changed);
     jfn_input::install_shell(Box::new(router_sink::ShellSink));
-    chrome::set_listener(Box::new(|inputs| post(Work::Chrome(inputs))));
     jfn_playback::chrome::subscribe_chrome(push_playback_chrome);
     jfn_color::theme::jfn_theme_color_subscribe(|rgb| {
-        post(Work::ChromeBackground(theme::from_rgb(rgb)));
+        if let Some(channel) = channel() {
+            channel
+                .chrome_background_tx
+                .send_replace(Some(theme::from_rgb(rgb)));
+        }
     });
     let window = jfn_platform_abi::subscribe_window_changed(push_window_state);
     push_window_state();
@@ -253,6 +259,12 @@ fn attach(
 }
 
 impl Shell {
+    /// Stops the render actor and releases the shell surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ShellShutdownError`] when the render actor or the surface
+    /// release fails.
     pub async fn shutdown(mut self) -> Result<(), ShellShutdownError> {
         let Some(platform) = self.close() else {
             return Ok(());
@@ -279,14 +291,7 @@ impl Shell {
             let _ = Box::leak(Box::new(platform));
             return Err(ShellShutdownError::Unterminated(result));
         }
-        let unstacked = jfn_platform_abi::stack::vacate(Plane::ShellOverlay);
-        let freed = platform.platform().free_surface(self.surface);
-        // One error is returned; the second of two is reported here.
-        if let (Err(_), Err(freed)) = (&unstacked, &freed) {
-            tracing::error!("shell shutdown: {freed}");
-        }
-        unstacked?;
-        Ok(freed?)
+        Ok(platform.platform().free_surface(self.surface)?)
     }
 
     /// Detaches the shell from the process; `None` once it already is.
@@ -304,9 +309,7 @@ impl Drop for Shell {
         let Some(platform) = self.close() else {
             return;
         };
-        if let Some(actor) = self.actor.take() {
-            actor.post(Work::Shutdown);
-        }
+        drop(self.actor.take());
         // Nothing here confirms the render thread ended.
         let _ = Box::leak(Box::new(platform));
         tracing::error!("shell drop: termination unconfirmed");
@@ -314,10 +317,6 @@ impl Drop for Shell {
 }
 
 static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn shell_surface() -> SurfaceHandle {
-    SURFACE.lock().unwrap_or(SurfaceHandle::NONE)
-}
 
 /// Loads the bundled font into the process font system on its own thread, so
 /// the scan overlaps mpv bring-up instead of gating first paint.
@@ -341,6 +340,11 @@ pub enum FontWarmupError {
     Panicked,
 }
 impl FontWarmup {
+    /// Waits for the font warmup worker to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FontWarmupError`] when the worker could not start or panicked.
     pub fn join(mut self) -> Result<(), FontWarmupError> {
         self.finish()
     }
@@ -408,6 +412,11 @@ pub fn shell_warm_fonts() -> FontWarmup {
     }
 }
 
+/// Waits until font warmup has finished.
+///
+/// # Errors
+///
+/// Returns a [`FontWarmupError`] when the worker could not start or panicked.
 pub async fn wait_fonts_ready() -> Result<(), FontWarmupError> {
     let mut ready = fonts_ready().subscribe();
     let result = match ready.wait_for(Option::is_some).await {
@@ -423,29 +432,43 @@ fn signal_fonts_ready(result: Result<(), FontWarmupError>) {
 /// Opens the combined overlay on its About tab. Installed as
 /// [`jfn_platform_abi::set_about_handler`].
 pub fn shell_open_about() {
-    post(Work::OpenAbout);
+    if let Some(channel) = channel() {
+        drop(channel.transition_tx.send(modal::Transition::OpenAbout));
+    }
 }
 
 /// Opens client settings. Work posted before the render thread starts remains
 /// queued in the process-wide shell channel.
 pub fn shell_open_client_settings() {
-    post(Work::OpenClientSettings);
+    if let Some(channel) = channel() {
+        drop(
+            channel
+                .transition_tx
+                .send(modal::Transition::OpenClientSettings),
+        );
+    }
 }
 
 const FONT: &[u8] = include_bytes!("assets/NotoSans-Regular.ttf");
 
 /// Posts `work` to the render actor. Never drops it: an actor that has not
 /// started yet finds it queued in the channel it takes at spawn.
-pub(crate) fn post(work: Work) {
-    if !CLOSED.load(std::sync::atomic::Ordering::Acquire) {
-        CHANNEL.get_or_init(Channel::new).post(work);
+pub(crate) fn post(input: Input) {
+    if let Some(channel) = channel() {
+        drop(channel.input_tx.send(input));
     }
+}
+
+pub(crate) fn channel() -> Option<&'static Channel> {
+    (!CLOSED.load(std::sync::atomic::Ordering::Acquire)).then(|| CHANNEL.get_or_init(Channel::new))
 }
 
 /// Subscribed into the refresh report at [`shell_start`]; wakes the pass, which
 /// now has a cadence to animate the spinner on.
 fn refresh_changed() {
-    post(Work::Redraw);
+    if let Some(channel) = channel() {
+        channel.frame_requested.notify_one();
+    }
 }
 
 fn push_playback_chrome() {
@@ -472,13 +495,11 @@ fn push_window_state() {
         }
     };
     let extent = window.extent;
-    post(Work::Window {
-        extent,
-        web_top: window.web_top,
-        basis: window.basis,
-    });
-    let surface = surface_guard.unwrap_or(SurfaceHandle::NONE);
-    if surface != SurfaceHandle::NONE {
+    CHANNEL
+        .get_or_init(Channel::new)
+        .window_tx
+        .send_replace(Some(window));
+    if let Some(surface) = *surface_guard {
         plat.surface_resize(surface, SurfaceSize { extent });
     }
 }
@@ -495,7 +516,7 @@ mod font_tests {
                 |result| {
                     assert!(sender.send(result).is_ok());
                 },
-            )
+            );
         }));
         assert!(result.is_err());
         assert!(matches!(

@@ -75,7 +75,7 @@ enum DecorationRequest {
 }
 
 impl DecorationRequest {
-    fn to_sctk(self) -> sctk_window::WindowDecorations {
+    const fn to_sctk(self) -> sctk_window::WindowDecorations {
         match self {
             Self::Auto => sctk_window::WindowDecorations::ServerDefault,
             Self::ClientSide => sctk_window::WindowDecorations::RequestClient,
@@ -86,7 +86,7 @@ impl DecorationRequest {
 
 /// The root window's cross-thread surface: everything the dispatch thread
 /// shares with its requesters. The thread's own `RootState` stays on its stack.
-pub(crate) struct RootShared {
+pub struct RootShared {
     decoration_request: Mutex<DecorationRequest>,
     effective: EffectiveState,
     boot: Mutex<BootGeometry>,
@@ -320,7 +320,7 @@ mod floating_restore {
     impl FloatingRestore {
         pub(super) const EMPTY: Self = Self(None);
 
-        pub(super) fn size(self) -> Option<WindowSize> {
+        pub(super) const fn size(self) -> Option<WindowSize> {
             self.0
         }
 
@@ -342,14 +342,14 @@ mod present_cap {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Presented(());
 
-    pub(super) fn acked(_: &WindowConfigure) -> Presented {
+    pub(super) const fn acked(_: &WindowConfigure) -> Presented {
         Presented(())
     }
 
     /// The tests exercise the state machines that route the token, not the ack
     /// itself, so they need one without a `WindowConfigure` to ack.
     #[cfg(test)]
-    pub(super) fn token_for_test() -> Presented {
+    pub(super) const fn token_for_test() -> Presented {
         Presented(())
     }
 }
@@ -382,7 +382,7 @@ mod presentation {
         Present,
     }
 
-    pub(super) fn plan(i: Inputs) -> Step {
+    pub(super) const fn plan(i: Inputs) -> Step {
         // Never commit a buffer before a configure was acked (protocol
         // violation); before the first map that means waiting for one.
         if !i.pending_configure && !i.mapped {
@@ -402,16 +402,27 @@ mod presentation {
     ) -> Option<WindowSize> {
         let pick =
             |pending: Option<NonZeroI32>, cur: Option<i32>, floating: Option<i32>| -> Option<i32> {
-                if let Some(p) = pending {
-                    Some(p.get())
-                } else if mode.uses_floating_restore() {
-                    floating
-                } else {
-                    cur.or(floating)
-                }
+                pending.map_or_else(
+                    || {
+                        if mode.uses_floating_restore() {
+                            floating
+                        } else {
+                            cur.or(floating)
+                        }
+                    },
+                    |p| Some(p.get()),
+                )
             };
-        let w = pick(pending.0, cur.map(|s| s.w()), floating.map(|s| s.w()))?;
-        let h = pick(pending.1, cur.map(|s| s.h()), floating.map(|s| s.h()))?;
+        let w = pick(
+            pending.0,
+            cur.map(super::super::window_state::WindowSize::w),
+            floating.map(super::super::window_state::WindowSize::w),
+        )?;
+        let h = pick(
+            pending.1,
+            cur.map(super::super::window_state::WindowSize::h),
+            floating.map(super::super::window_state::WindowSize::h),
+        )?;
         WindowSize::new(w, h)
     }
 }
@@ -469,7 +480,7 @@ mod remap {
     }
 
     impl Remap {
-        pub(super) fn hide(&mut self) {
+        pub(super) const fn hide(&mut self) {
             *self = Self {
                 hidden: true,
                 held: None,
@@ -477,7 +488,7 @@ mod remap {
             };
         }
 
-        pub(super) fn show(&mut self) -> OnShow {
+        pub(super) const fn show(&mut self) -> OnShow {
             self.hidden = false;
             if let Some(acked) = self.held.take() {
                 return OnShow::RemapNow(acked);
@@ -511,7 +522,7 @@ enum RemapMode {
 /// What a show must re-request to bring the window back in the mode it was
 /// hidden in. An unmapped toplevel returns to floating on its own, and tiling
 /// is the compositor's to decide, so neither needs anything.
-fn remap_mode_request(mode: crate::window_state::WindowMode) -> Option<RemapMode> {
+const fn remap_mode_request(mode: crate::window_state::WindowMode) -> Option<RemapMode> {
     match mode {
         crate::window_state::WindowMode::Maximized => Some(RemapMode::Maximized),
         crate::window_state::WindowMode::Fullscreen => Some(RemapMode::Fullscreen),
@@ -590,7 +601,7 @@ impl RootState {
             .store(true, Ordering::Release);
     }
 
-    fn present_transaction(&mut self, _present: Presented) {
+    fn present_transaction(&self, _present: Presented) {
         self.surface().commit();
     }
 
@@ -618,7 +629,7 @@ impl RootState {
     /// Re-state what the unmap discarded, ahead of the commit that re-maps.
     ///
     /// xdg-shell drops every toplevel attribute at unmap: the toplevel "returns
-    /// to the state it had right after xdg_surface.get_toplevel". Boot sets
+    /// to the state it had right after `xdg_surface.get_toplevel`". Boot sets
     /// these once, so without this a re-map comes back nameless, without its app
     /// id, un-maximized, and — under `Auto`, where we send no `set_mode` — with
     /// whatever decorations the compositor picks the second time around.
@@ -646,12 +657,12 @@ impl RootState {
 
     /// Re-attach the background the unmap detached, so the commit that follows
     /// carries a buffer and maps the toplevel again.
-    fn finish_remap(&mut self) {
+    fn finish_remap(&self) {
         self.attach_background();
         crate::wl_state::damage_all(self.surface());
         // set_window_visible already asserted visible=true unconditionally;
         // re-assert the real suspended state in case it raced ahead of it.
-        crate::window_state::feed_suspended(self.suspended);
+        jfn_playback::lifecycle::jfn_lifecycle_set_visible(!self.suspended);
     }
 
     fn attach_background(&self) {
@@ -678,7 +689,7 @@ impl RootState {
 /// `Backend`s that share this one `wl_display` — so `wl_state` can rebuild the
 /// surface under its own `Backend` via `ObjectId::from_ptr`.
 #[derive(Copy, Clone)]
-pub(crate) struct RootSurfaceHandle(std::ptr::NonNull<c_void>);
+pub struct RootSurfaceHandle(std::ptr::NonNull<c_void>);
 
 // Process-lifetime `wl_proxy` owned by the root thread; the handle only
 // republishes it for reconstruction and never destroys it.
@@ -686,7 +697,7 @@ unsafe impl Send for RootSurfaceHandle {}
 unsafe impl Sync for RootSurfaceHandle {}
 
 impl RootSurfaceHandle {
-    pub(crate) fn as_ptr(self) -> *mut c_void {
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -726,10 +737,10 @@ enum ModeRequest {
 }
 
 impl ModeRequest {
-    fn resolve(self, current: bool) -> bool {
+    const fn resolve(self, current: bool) -> bool {
         match self {
-            ModeRequest::Set(on) => on,
-            ModeRequest::Toggle => !current,
+            Self::Set(on) => on,
+            Self::Toggle => !current,
         }
     }
 }
@@ -750,7 +761,7 @@ fn apply_command(state: &mut RootState, cmd: WindowCommand) {
             if let Some(seat) = &state.seat {
                 match xdg_toplevel::ResizeEdge::try_from(edge) {
                     Ok(e) => state.window.resize(seat, serial, e),
-                    Err(_) => {
+                    Err(()) => {
                         tracing::warn!(target: "Main", "interactive resize dropped: bad edge {edge}");
                     }
                 }
@@ -877,7 +888,7 @@ struct RootThread {
 /// Stop and join the dispatch thread, releasing its `wl_display` read barrier.
 /// Must run before mpv's VO teardown, or that roundtrip deadlocks on the barrier.
 /// An error is that thread's panic.
-pub(crate) fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
+pub fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
     let Some(t) = rt.root().thread.get() else {
         return Ok(());
     };
@@ -885,10 +896,6 @@ pub(crate) fn cleanup(rt: &'static WlRuntime) -> thread::Result<()> {
     rt.root().wake();
     let handle = t.handle.lock().take();
     handle.map_or(Ok(()), JoinHandle::join)
-}
-
-fn vo_display(rt: &WlRuntime) -> Option<crate::app_conn::AppDisplay> {
-    crate::app_conn::app_display(rt)
 }
 
 struct Required {
@@ -912,20 +919,13 @@ fn bind_required(
     })
 }
 
-fn has_decoration_manager(globals: &wayland_client::globals::GlobalList) -> bool {
-    globals.contents().with_list(|list| {
-        list.iter()
-            .any(|g| g.interface == "zxdg_decoration_manager_v1")
-    })
-}
-
 /// Creates the app-owned toplevel and starts its dispatch thread. Idempotent:
 /// it is polled until mpv's VO display is available.
-pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
+pub async fn ensure_started(rt: &'static WlRuntime) {
     if rt.root().started.load(Ordering::Acquire) {
         return;
     }
-    let Some(display) = vo_display(rt) else {
+    let Some(display) = crate::app_conn::app_display(rt) else {
         return;
     };
     if rt.root().started.swap(true, Ordering::AcqRel) {
@@ -935,26 +935,23 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     let backend =
         unsafe { wayland_backend::client::Backend::from_foreign_display(display.as_ptr().cast()) };
     let conn = Connection::from_backend(backend);
-    let (globals, queue) = match registry_queue_init::<RootState>(&conn) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: {}", InitError::from(e));
-            return;
-        }
+    let Ok((globals, queue)) = registry_queue_init::<RootState>(&conn)
+        .map_err(InitError::from)
+        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
+    else {
+        return;
     };
     let qh = queue.handle();
 
-    let Required {
+    let Ok(Required {
         compositor,
         shm,
         xdg_shell,
         viewporter,
-    } = match bind_required(&globals, &qh) {
-        Ok(bound) => bound,
-        Err(e) => {
-            tracing::error!(target: "Main", "root window: {e}");
-            return;
-        }
+    }) = bind_required(&globals, &qh)
+        .inspect_err(|e| tracing::error!(target: "Main", "root window: {e}"))
+    else {
+        return;
     };
     let decoration_request = rt.root().decoration_request();
     let window = xdg_shell.create_window(
@@ -972,8 +969,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     window.set_app_id(APP_ID);
 
     let boot = rt.root().boot_geometry();
-    let (boot_w, boot_h, boot_max) = (boot.w, boot.h, boot.maximized);
-    if boot_max {
+    if boot.maximized {
         window.set_maximized();
     }
 
@@ -992,11 +988,10 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
         .map(|mgr| mgr.create(&surface, &qh, ()));
 
     let seat: Option<WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
-    let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
 
     window
         .xdg_surface()
-        .set_window_geometry(0, 0, boot_w, boot_h);
+        .set_window_geometry(0, 0, boot.w, boot.h);
     // A commit with no buffer, to elicit the first `xdg_surface.configure`. It
     // must not wait for a scale: some compositors send `preferred_scale` only
     // in response to a commit.
@@ -1008,6 +1003,8 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
     let _ = rt.root().window.set(window.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut floating = FloatingRestore::EMPTY;
+    floating.record(crate::window_state::WindowMode::Floating, boot.w, boot.h);
 
     let state = RootState {
         rt,
@@ -1017,7 +1014,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
         window,
         decorations_negotiated,
         seat,
-        activation,
+        activation: globals.bind(&qh, 1..=1, ()).ok(),
         #[cfg(feature = "kde-palette")]
         palette,
         shm_pool: new_slot_pool(&shm, "root window"),
@@ -1031,11 +1028,7 @@ pub(crate) async fn ensure_started(rt: &'static WlRuntime) {
         pending_h: None,
         mode: crate::window_state::WindowMode::Floating,
         suspended: false,
-        floating: {
-            let mut f = FloatingRestore::EMPTY;
-            f.record(crate::window_state::WindowMode::Floating, boot_w, boot_h);
-            f
-        },
+        floating,
         pending_configure: None,
         present: None,
         pre_fs_maximized: false,
@@ -1098,7 +1091,10 @@ fn negotiate_decorations(
     globals: &wayland_client::globals::GlobalList,
     request: DecorationRequest,
 ) -> bool {
-    let negotiated = has_decoration_manager(globals);
+    let negotiated = globals.contents().with_list(|list| {
+        list.iter()
+            .any(|g| g.interface == "zxdg_decoration_manager_v1")
+    });
     if !negotiated {
         if request == DecorationRequest::ServerSide {
             tracing::warn!(target: "Main", "root window: no zxdg_decoration_manager_v1; server-side requested, drawing no titlebar");
@@ -1399,7 +1395,7 @@ impl WindowHandler for RootState {
         let suspended = configure.state.contains(WindowState::SUSPENDED);
         if suspended != self.suspended {
             self.suspended = suspended;
-            crate::window_state::feed_suspended(suspended);
+            jfn_playback::lifecycle::jfn_lifecycle_set_visible(!suspended);
         }
 
         // Absent the decoration protocol SCTK reports its client-side default,
@@ -1433,7 +1429,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for RootState {
         state: &mut Self,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1479,7 +1475,7 @@ impl Dispatch<OrgKdeKwinServerDecorationPaletteManager, ()> for RootState {
         _: &mut Self,
         _: &OrgKdeKwinServerDecorationPaletteManager,
         _: <OrgKdeKwinServerDecorationPaletteManager as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -1492,7 +1488,7 @@ impl Dispatch<OrgKdeKwinServerDecorationPalette, ()> for RootState {
         _: &mut Self,
         _: &OrgKdeKwinServerDecorationPalette,
         _: <OrgKdeKwinServerDecorationPalette as Proxy>::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {

@@ -1,4 +1,6 @@
-//! CEF-facing per-surface ops. Every structure change is expressed as desired
+//! CEF-facing per-surface ops.
+//!
+//! Every structure change is expressed as desired
 //! state plus a [`GeometryCommand`] enqueued to the geometry thread (the sole
 //! structure writer); pixel presents route to the surface's [`OverlayActor`].
 //!
@@ -16,11 +18,10 @@ pub use jfn_platform_abi::JfnRect;
 
 use jfn_playback::shutdown::jfn_shutting_down;
 
-/// Reserve a surface id and its content actor, then ask the geometry thread to
-/// create the window at `initial`. Returns synchronously; the window lands
+/// Returns synchronously; the window lands
 /// shortly after and the actor drops frames until it does.
 pub fn alloc_surface(
-    initial: Visibility,
+    overlay: jfn_platform_abi::Overlay,
     gpu: std::sync::Arc<jfn_gpu_paint::Surfaces>,
 ) -> SurfaceId {
     let actor = OverlayActor::new(gpu);
@@ -31,15 +32,24 @@ pub fn alloc_surface(
         target_ready: Vec::new(),
         top_physical: 0,
     });
-    let _ = enqueue(GeometryCommand::Create { id, initial });
+    let _ = enqueue(GeometryCommand::Create {
+        id,
+        initial: Visibility::Hidden,
+        overlay,
+    });
     id
 }
 
 /// Stop the content actor, invalidate the id, then ask the geometry thread to
-/// destroy the window. Order: (1) remove from the registry (invalidates the
+/// destroy the window.
+///
+/// Order: (1) remove from the registry (invalidates the
 /// public id), (2) stop+join the actor (frees content resources), (3) enqueue
 /// structure teardown on the geometry owner.
-/// An error is the content actor's panic.
+///
+/// # Errors
+///
+/// Returns the content actor's panic.
 pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> {
     let record = registry().lock().remove(id);
     let joined = record.map_or(Ok(()), |record| {
@@ -49,11 +59,17 @@ pub fn free_surface(id: SurfaceId) -> Result<(), jfn_platform_abi::DetachError> 
     joined
 }
 
-/// Hand `frame` to this surface's content actor, or give it back when the
-/// surface has no commit stream for it: it is gone, externally presented, the
-/// process is shutting down, an accelerated frame is at a size the resize gate
-/// rejects, or a software frame's pixels do not cover its size.
-pub fn present<'a>(id: SurfaceId, frame: PaintFrame<'a>) -> Result<Presented, PaintFrame<'a>> {
+/// Hand `frame` to this surface's content actor.
+///
+/// The frame is given back when the surface has no commit stream for it: it
+/// is gone, externally presented, the process is shutting down, an
+/// accelerated frame is at a size the resize gate rejects, or a software
+/// frame's pixels do not cover its size.
+///
+/// # Errors
+///
+/// Returns `frame` unpresented in each of the cases above.
+pub fn present(id: SurfaceId, frame: PaintFrame<'_>) -> Result<Presented, PaintFrame<'_>> {
     if jfn_shutting_down() {
         return Err(frame);
     }
@@ -71,7 +87,7 @@ pub fn present<'a>(id: SurfaceId, frame: PaintFrame<'a>) -> Result<Presented, Pa
     // Taken before the frame is consumed: the actor holds a frame the swapchain
     // could not take, and only the producer named here is owed its successor.
     let source = frame.source();
-    Ok(frame.present(|content| {
+    let presented = frame.present(|content| {
         match content {
             Content::Accelerated(texture) => record.actor.present_shared(texture, source),
             Content::Software {
@@ -83,7 +99,9 @@ pub fn present<'a>(id: SurfaceId, frame: PaintFrame<'a>) -> Result<Presented, Pa
                 .present_software(dirty, pixels, size.w, size.h, source),
         }
         Presented::issued()
-    }))
+    });
+    drop(g);
+    Ok(presented)
 }
 
 /// Whether the content can reach the screen at all, checked before the frame is
@@ -124,15 +142,18 @@ pub fn surface_set_top_inset(id: SurfaceId, top_physical: c_int) {
 /// created its window.
 ///
 /// The first call marks the surface external: the geometry thread then gives it
-/// an empty XShape input region, issues no `GrabButton` on it, and its actor
+/// an empty `XShape` input region, issues no `GrabButton` on it, and its actor
 /// drops every present.
+#[must_use]
 pub fn window_target(id: SurfaceId) -> Option<jfn_gpu_paint::WindowTarget> {
     let (first, window) = {
         let mut g = registry().lock();
         let record = g.get_mut(id)?;
         let first = !record.external;
         record.external = true;
-        (first, record.window)
+        let window = record.window;
+        drop(g);
+        (first, window)
     };
     if first {
         let _ = enqueue(GeometryCommand::SetExternal { id });
@@ -166,21 +187,7 @@ pub fn on_target_ready(id: SurfaceId, ready: Box<dyn FnOnce() + Send>) {
 /// geometry thread (the sole owner of map state) has applied it and its server
 /// round trip has returned.
 pub fn set_visibility(id: SurfaceId, visibility: Visibility) -> VisibilityCommit {
-    let ack = match enqueue(GeometryCommand::SetVisibility { id, visibility }) {
-        Some(ticket) => Ack::deferred(wait_applied(ticket)),
-        // No geometry thread to apply it: nothing will ever acknowledge.
-        None => Ack::immediate(),
-    };
+    let ack = enqueue(GeometryCommand::SetVisibility { id, visibility })
+        .map_or_else(Ack::immediate, |ticket| Ack::deferred(wait_applied(ticket)));
     VisibilityCommit::issued(visibility, ack)
-}
-
-/// Stack `ordered[0..]` above the app top-level, bottom to top.
-pub fn apply_stack(ordered: &[SurfaceId]) -> Result<(), jfn_platform_abi::StackError> {
-    enqueue(GeometryCommand::SetOrder {
-        ids: ordered.to_vec(),
-    })
-    .map(|_ticket| ())
-    .ok_or_else(|| {
-        jfn_platform_abi::StackError::new("X11 restack", "the geometry thread is not running")
-    })
 }

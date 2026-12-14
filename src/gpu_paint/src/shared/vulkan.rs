@@ -12,9 +12,9 @@ use crate::shared::{ImportFailed, Imported, Opened};
 use crate::{DmabufFormat, SharedTexture};
 
 /// A DRM render node, as `(major, minor)`.
-pub(crate) type RenderNode = (i64, i64);
+pub type RenderNode = (i64, i64);
 
-pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
+pub fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool {
     unsafe { adapter.as_hal::<vulkan::Api>() }
         .and_then(|hal| {
             drm_render_node(
@@ -28,21 +28,21 @@ pub(crate) fn adapter_matches(adapter: &wgpu::Adapter, want: RenderNode) -> bool
 /// Open the device with the dmabuf extensions wgpu-hal does not enable itself,
 /// injected through the device-create callback. The hal open is synchronous,
 /// so nothing here waits; it is `async` because the other backends' opens are.
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
+pub async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, SurfaceLost> {
     let limits = adapter.limits();
 
     let (want_import, extra_exts) = unsafe {
-        match adapter.as_hal::<vulkan::Api>() {
-            Some(hal) => {
+        adapter.as_hal::<vulkan::Api>().map_or_else(
+            || (false, Vec::new()),
+            |hal| {
                 let ash_instance = hal.shared_instance().raw_instance();
                 let phys = hal.raw_physical_device();
                 (
                     import_supported(ash_instance, phys),
                     extra_device_extensions(ash_instance, phys),
                 )
-            }
-            None => (false, Vec::new()),
-        }
+            },
+        )
     };
 
     let open_device = unsafe {
@@ -89,14 +89,16 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, Surfa
 }
 
 /// Stateless: a dmabuf import is per-frame and owns nothing across frames.
-pub(crate) struct Importer;
+pub struct Importer;
 
 impl Importer {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self
     }
+}
 
-    pub(crate) fn import(
+impl super::Import for Importer {
+    fn import(
         &mut self,
         device: &wgpu::Device,
         frame: &SharedTexture,
@@ -127,7 +129,7 @@ const REQUIRED_EXTENSIONS: [&CStr; 4] = [
     ext::queue_family_foreign::NAME,
 ];
 
-fn ext_name(props: &vk::ExtensionProperties) -> &CStr {
+const fn ext_name(props: &vk::ExtensionProperties) -> &CStr {
     // SAFETY: the array is a NUL-terminated C string filled by the driver.
     unsafe { CStr::from_ptr(props.extension_name.as_ptr()) }
 }
@@ -166,41 +168,35 @@ fn drm_render_node(instance: &ash::Instance, phys: vk::PhysicalDevice) -> Option
     (drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor))
 }
 
-/// Whether the device advertises every extension the import path needs.
-fn required_extensions_present(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
-    let available = device_extensions(instance, phys);
-    REQUIRED_EXTENSIONS
-        .iter()
-        .all(|want| available.iter().any(|p| ext_name(p) == *want))
-}
-
 fn required_extensions_enabled(device: &wgpu::Device) -> bool {
-    unsafe { device.as_hal::<vulkan::Api>() }
-        .map(|d| {
-            let enabled = d.enabled_device_extensions();
-            REQUIRED_EXTENSIONS
-                .iter()
-                .all(|want| enabled.contains(want))
-        })
-        .unwrap_or(false)
+    unsafe { device.as_hal::<vulkan::Api>() }.is_some_and(|d| {
+        let enabled = d.enabled_device_extensions();
+        REQUIRED_EXTENSIONS
+            .iter()
+            .all(|want| enabled.contains(want))
+    })
 }
 
-fn vk_format(format: DmabufFormat) -> vk::Format {
-    match format {
-        DmabufFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
-        DmabufFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
-    }
-}
-
-fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
+const fn wgpu_format(format: DmabufFormat) -> wgpu::TextureFormat {
     match format {
         DmabufFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
         DmabufFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
 
+const fn vk_format(format: DmabufFormat) -> vk::Format {
+    match format {
+        DmabufFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+        DmabufFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
 fn import_supported(instance: &ash::Instance, phys: vk::PhysicalDevice) -> bool {
-    if !required_extensions_present(instance, phys) {
+    let available = device_extensions(instance, phys);
+    if !REQUIRED_EXTENSIONS
+        .iter()
+        .all(|want| available.iter().any(|p| ext_name(p) == *want))
+    {
         return false;
     }
     unsafe { format_importable(instance, phys, vk::Format::B8G8R8A8_UNORM) }
@@ -266,7 +262,10 @@ unsafe fn import(
     device: &wgpu::Device,
     frame: &SharedTexture,
 ) -> Result<(wgpu::Texture, u64), ImportFailed> {
-    let coded = (frame.coded().w.max(0) as u32, frame.coded().h.max(0) as u32);
+    let coded = (
+        u32::try_from(frame.coded().w).unwrap_or(0),
+        u32::try_from(frame.coded().h).unwrap_or(0),
+    );
     if frame.planes().is_empty() {
         return Err(ImportFailed("no planes"));
     }
@@ -306,11 +305,7 @@ unsafe fn import(
 /// samples an image it does not own and faults (device lost). Must use the
 /// raw HAL encoding API only: wgpu forbids mixing raw and normal wgpu
 /// commands in the same `CommandEncoder`.
-pub(crate) fn acquire_barrier(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    image: u64,
-) {
+pub fn acquire_barrier(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, image: u64) {
     let cmd = unsafe { encoder.as_hal_mut::<vulkan::Api, _, _>(|e| e.map(|e| e.raw_handle())) };
     let Some(cmd) = cmd else { return };
     let Some(hal_device) = (unsafe { device.as_hal::<vulkan::Api>() }) else {
@@ -349,7 +344,10 @@ unsafe fn import_hal_texture(
     hal_device: &vulkan::Device,
     frame: &SharedTexture,
 ) -> Result<(vulkan::Texture, vk::Image), ImportFailed> {
-    let coded = (frame.coded().w.max(0) as u32, frame.coded().h.max(0) as u32);
+    let coded = (
+        u32::try_from(frame.coded().w).unwrap_or(0),
+        u32::try_from(frame.coded().h).unwrap_or(0),
+    );
     let plane = &frame.planes()[0];
     let ash_device = hal_device.raw_device();
     let instance = hal_device.shared_instance().raw_instance();
@@ -365,7 +363,7 @@ unsafe fn import_hal_texture(
         .map(|p| vk::SubresourceLayout {
             offset: p.offset,
             size: 0,
-            row_pitch: p.stride as u64,
+            row_pitch: u64::from(p.stride),
             array_pitch: 0,
             depth_pitch: 0,
         })
@@ -498,13 +496,8 @@ unsafe fn import_memory(
         .memory_type_index(mem_type_index)
         .push_next(&mut dedicated)
         .push_next(&mut import_info);
-    match unsafe { ash_device.allocate_memory(&alloc_info, None) } {
-        Ok(memory) => {
-            // fd consumed by Vulkan — relinquish without closing.
-            let _relinquished = import_fd.into_raw_fd();
-            Ok(memory)
-        }
-        // fd not consumed on failure — dropping the dup closes it.
-        Err(_) => Err(ImportFailed("vkAllocateMemory")),
-    }
+    let memory = unsafe { ash_device.allocate_memory(&alloc_info, None) }
+        .map_err(|_| ImportFailed("vkAllocateMemory"))?;
+    let _relinquished = import_fd.into_raw_fd();
+    Ok(memory)
 }

@@ -13,7 +13,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use crate::layer::{LayerSurface, SurfaceRef, ViewportState};
 use crate::layer_actor::{LayerActor, LayerBackend};
 use crate::runtime::WlRuntime;
-use crate::wl_state::{PlatformSurface, WlState, size_in_tolerance};
+use crate::wl_state::{PlatformSurface, WlState};
 
 fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
     rt.try_core().map(parking_lot::Mutex::lock)
@@ -22,15 +22,6 @@ fn core(rt: &WlRuntime) -> Option<parking_lot::MutexGuard<'_, WlState>> {
 // =====================================================================
 // Lifetime helpers
 // =====================================================================
-
-/// The returned pointer is stable for the surface's lifetime; the caller owns
-/// it until `free_surface`.
-fn new_boxed(
-    visibility: Visibility,
-    placement: jfn_platform_abi::SurfacePlacement,
-) -> *mut PlatformSurface {
-    Box::into_raw(Box::new(PlatformSurface::new(visibility, placement)))
-}
 
 unsafe fn drop_boxed(p: *mut PlatformSurface) {
     if !p.is_null() {
@@ -46,16 +37,13 @@ unsafe fn surface_mut<'a>(p: *mut PlatformSurface) -> &'a mut PlatformSurface {
 // alloc / free / restack
 // =====================================================================
 
-pub(crate) fn alloc_surface(
+pub fn alloc_surface(
     rt: &'static WlRuntime,
-    initial: Visibility,
-    placement: jfn_platform_abi::SurfacePlacement,
-) -> *mut PlatformSurface {
+    overlay: jfn_platform_abi::Overlay,
+) -> Result<*mut PlatformSurface, jfn_platform_abi::AllocError> {
     // Take the lock before allocating: bailing out afterwards would leak the box.
-    let Some(mut st) = core(rt) else {
-        return std::ptr::null_mut();
-    };
-    let ptr = new_boxed(initial, placement);
+    let mut st = core(rt).ok_or(jfn_platform_abi::AllocError)?;
+    let ptr = Box::into_raw(Box::new(PlatformSurface::new(Visibility::Hidden, overlay)));
     // SAFETY: ptr is freshly heap-allocated; no aliases yet.
     let s = unsafe { surface_mut(ptr) };
 
@@ -73,7 +61,7 @@ pub(crate) fn alloc_surface(
 
     s.layer_actor = Some(build_actor(rt, &st, &surface, &viewport, s.visibility));
     s.surface = Some(SurfaceRef::new(surface, viewport));
-    crate::wl_state::parent_layer(&mut st, ptr);
+    crate::wl_state::parent_layer_locked(&st, ptr);
     if let Some(extent) = rt.window().window_extent()
         && let Err(e) = place(s, extent)
     {
@@ -85,12 +73,22 @@ pub(crate) fn alloc_surface(
         &mut st,
         crate::scene::SceneEvent::LayerAdded(crate::scene::LayerId(ptr as usize)),
     );
+    match overlay {
+        jfn_platform_abi::Overlay::Web => st.stack.insert(0, ptr),
+        jfn_platform_abi::Overlay::Shell => st.stack.push(ptr),
+    }
+    let order = st
+        .stack
+        .iter()
+        .map(|p| crate::scene::LayerId(*p as usize))
+        .collect();
+    crate::scene::dispatch(rt, &mut st, crate::scene::SceneEvent::Order(order));
     drop(st);
     rt.root().request_present();
-    ptr
+    Ok(ptr)
 }
 
-pub(crate) fn free_surface(
+pub fn free_surface(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
 ) -> Result<(), jfn_platform_abi::DetachError> {
@@ -137,36 +135,13 @@ pub(crate) fn free_surface(
     joined
 }
 
-/// Applies the whole order, bottom first, replacing whatever was applied before.
-pub(crate) fn restack(
-    rt: &'static WlRuntime,
-    ordered: &[*mut PlatformSurface],
-) -> Result<(), Unrepresentable> {
-    let Some(mut st) = core(rt) else {
-        return Ok(());
-    };
-    st.stack.clear();
-    st.stack.extend_from_slice(ordered);
-    let placed = match rt.window().window_extent() {
-        Some(extent) => place_all(ordered, extent),
-        None => Ok(()),
-    };
-    let order: Vec<crate::scene::LayerId> = ordered
-        .iter()
-        .filter(|p| !p.is_null())
-        .map(|p| crate::scene::LayerId(*p as usize))
-        .collect();
-    crate::scene::dispatch(rt, &mut st, crate::scene::SceneEvent::Order(order));
-    placed
-}
-
 // =====================================================================
 // visibility
 // =====================================================================
 
 /// Sets the surface's visibility and returns its commit. Await the commit
 /// with the lock released.
-pub(crate) fn set_visibility(
+pub fn set_visibility(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     visibility: Visibility,
@@ -206,11 +181,9 @@ fn covered(
     extent: crate::window_state::PublishedWindow,
 ) -> Result<Covered, Unrepresentable> {
     let (logical, physical) = (extent.logical(), extent.physical());
-    let top = match s.placement {
-        jfn_platform_abi::SurfacePlacement::Window => 0,
-        jfn_platform_abi::SurfacePlacement::BelowTitlebar => {
-            extent.web_top().unwrap_or(0).clamp(0, logical.h())
-        }
+    let top = match s.overlay {
+        jfn_platform_abi::Overlay::Shell => 0,
+        jfn_platform_abi::Overlay::Web => extent.web_top().unwrap_or(0).clamp(0, logical.h()),
     };
     let top_physical = extent.scale().to_physical(top)?.clamp(0, physical.h());
     Ok(Covered {
@@ -258,7 +231,7 @@ fn place_all(
 ///
 /// Takes the `WlState` lock. Desync lets the surface's own commits reach the
 /// compositor without a parent commit, so its frame callbacks arrive.
-pub(crate) fn window_target(
+pub fn window_target(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
 ) -> Option<jfn_gpu_paint::WindowTarget> {
@@ -283,7 +256,7 @@ pub(crate) fn window_target(
 /// Identity of the dmabuf behind a frame, for the buffer pool: CEF recycles a
 /// small set of buffers, so the same `(dev, ino)` means the same `wl_buffer`
 /// can be reattached instead of rebuilt. `None` disables pooling for the frame.
-pub(crate) fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
+pub fn dmabuf_pool_key(frame: &SharedTexture) -> Option<(u64, u64)> {
     let plane = frame.planes().first()?;
     nix::sys::stat::fstat(&plane.fd)
         .ok()
@@ -333,8 +306,7 @@ fn window_viewport(rt: &WlRuntime) -> ViewportState {
 /// surface has no commit stream for it right now.
 ///
 /// Asked before the frame is consumed. A window that has published no extent
-/// rejects every frame. A dmabuf frame also needs the protocol and a size the
-/// window still expects.
+/// rejects every frame. A dmabuf frame also needs the protocol.
 fn accepts(
     rt: &'static WlRuntime,
     st: &WlState,
@@ -346,12 +318,7 @@ fn accepts(
     }
     let extent = rt.window().window_extent()?;
     match content {
-        Content::Accelerated(tex) => {
-            st.dmabuf.is_some()
-                && tex.coded().w > 0
-                && tex.coded().h > 0
-                && size_in_tolerance(rt, tex.visible_rect().w, tex.visible_rect().h)
-        }
+        Content::Accelerated(tex) => st.dmabuf.is_some() && tex.coded().w > 0 && tex.coded().h > 0,
         Content::Software { size, pixels, .. } => {
             size.w > 0
                 && size.h > 0
@@ -365,7 +332,7 @@ fn accepts(
 
 /// Hands `frame` to the surface's actor, or back to its producer when this
 /// surface has no commit stream for it.
-pub(crate) fn present<'a>(
+pub fn present<'a>(
     rt: &'static WlRuntime,
     ptr: *mut PlatformSurface,
     frame: PaintFrame<'a>,
@@ -407,10 +374,7 @@ pub(crate) fn present<'a>(
     }))
 }
 
-pub(crate) fn on_configure(
-    rt: &'static WlRuntime,
-    fullscreen: bool,
-) -> Result<(), Unrepresentable> {
+pub fn on_configure(rt: &'static WlRuntime, fullscreen: bool) -> Result<(), Unrepresentable> {
     let Some(ext) = rt.window().window_extent() else {
         return Ok(());
     };

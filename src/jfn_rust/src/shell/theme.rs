@@ -4,7 +4,9 @@ use iced_core::Color;
 
 /// Every opaque pixel the shell overlay puts on screen belongs to a widget:
 /// the frame is always cleared fully transparent, so wherever no widget draws,
-/// jellyfin-web shows through. The two colours a frame cannot derive for
+/// jellyfin-web shows through.
+///
+/// The two colours a frame cannot derive for
 /// itself are carried here.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Theme {
@@ -17,7 +19,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme {
+        Self {
             chrome_background: BACKGROUND,
             backdrop: Color::TRANSPARENT,
             palette: Palette::DEFAULT,
@@ -43,7 +45,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub const DEFAULT: Palette = Palette {
+    pub const DEFAULT: Self = Self {
         card: CARD,
         border: CARD_BORDER,
         field: FIELD,
@@ -64,7 +66,7 @@ impl Palette {
         menu: MenuColors::DEFAULT,
     };
 
-    pub const CATPPUCCIN_MOCHA: Palette = Palette {
+    pub const CATPPUCCIN_MOCHA: Self = Self {
         card: rgb(0x1e, 0x1e, 0x2e),
         border: rgb(0x45, 0x47, 0x5a),
         field: rgb(0x31, 0x32, 0x44),
@@ -80,15 +82,17 @@ impl Palette {
         menu: MenuColors::CATPPUCCIN_MOCHA,
     };
 
-    pub fn named(name: &str) -> Palette {
+    #[must_use]
+    pub fn named(name: &str) -> Self {
         match name {
-            CATPPUCCIN_MOCHA_NAME => Palette::CATPPUCCIN_MOCHA,
-            _ => Palette::DEFAULT,
+            CATPPUCCIN_MOCHA_NAME => Self::CATPPUCCIN_MOCHA,
+            _ => Self::DEFAULT,
         }
     }
 
-    pub fn current() -> Palette {
-        Palette::named(&jfn_config::theme())
+    #[must_use]
+    pub fn current() -> Self {
+        Self::named(&jfn_config::theme())
     }
 }
 
@@ -96,6 +100,7 @@ pub const CATPPUCCIN_MOCHA_NAME: &str = "catppuccin-mocha";
 
 pub const THEME_NAMES: [&str; 2] = ["", CATPPUCCIN_MOCHA_NAME];
 
+#[must_use]
 pub fn theme_label(name: &str) -> String {
     match name {
         CATPPUCCIN_MOCHA_NAME => "Catppuccin Mocha",
@@ -131,7 +136,7 @@ pub struct MenuColors {
 }
 
 impl MenuColors {
-    pub const DEFAULT: MenuColors = MenuColors {
+    pub const DEFAULT: Self = Self {
         background: [0x2b, 0x2b, 0x2b],
         border: [0x55, 0x55, 0x55],
         hover: [0x3d, 0x3d, 0x3d],
@@ -140,7 +145,7 @@ impl MenuColors {
         text_disabled: [0x88, 0x88, 0x88],
     };
 
-    pub const CATPPUCCIN_MOCHA: MenuColors = MenuColors {
+    pub const CATPPUCCIN_MOCHA: Self = Self {
         background: [0x1e, 0x1e, 0x2e],
         border: [0x45, 0x47, 0x5a],
         hover: [0x31, 0x32, 0x44],
@@ -156,7 +161,7 @@ pub fn chrome_background() -> Color {
     from_rgb(jfn_color::theme::jfn_theme_color_current())
 }
 
-pub(crate) fn from_rgb(value: u32) -> Color {
+pub(crate) const fn from_rgb(value: u32) -> Color {
     rgb(
         ((value >> 16) & 0xff) as u8,
         ((value >> 8) & 0xff) as u8,
@@ -177,7 +182,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 pub const BACKGROUND: Color = rgb(0x10, 0x10, 0x10);
 
 /// The bundled family, named rather than left to `Family::SansSerif` — which
-/// cosmic-text resolves against the system database. Every widget the shell
+/// cosmic-text resolves against the system database.
+///
+/// Every widget the shell
 /// overlay builds takes it as [`iced_core::renderer::Settings::default_font`],
 /// so it is the overlay's `Font::DEFAULT` in the only sense that governs what
 /// is drawn.
@@ -248,6 +255,7 @@ impl iced_core::widget::text::Catalog for Theme {
 impl Theme {
     /// Field fill, a two-pixel border that is the accent while focused and
     /// the border colour otherwise, text value, accent-fill selection.
+    #[must_use]
     pub fn field_style(&self, focused: bool) -> crate::shell::field::Style {
         let p = &self.palette;
         crate::shell::field::Style {
@@ -265,6 +273,7 @@ impl Theme {
 
     /// The focus indicator shared by Settings actions, checkboxes, and selects.
     /// It overlays their existing state without replacing its fill or text style.
+    #[must_use]
     pub fn control_focus_border(&self) -> iced_core::Border {
         iced_core::Border {
             color: self.palette.accent,
@@ -369,9 +378,8 @@ impl iced_widget::checkbox::Catalog for Theme {
     ) -> iced_widget::checkbox::Style {
         use iced_widget::checkbox::Status;
         let (checked, highlighted) = match status {
-            Status::Active { is_checked } => (is_checked, false),
             Status::Hovered { is_checked } => (is_checked, true),
-            Status::Disabled { is_checked } => (is_checked, false),
+            Status::Active { is_checked } | Status::Disabled { is_checked } => (is_checked, false),
         };
         let p = &self.palette;
         iced_widget::checkbox::Style {

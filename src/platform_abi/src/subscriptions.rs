@@ -27,7 +27,7 @@ struct Registry {
 
 /// A set of independent registrations, including duplicate callback functions.
 #[derive(Default)]
-pub(crate) struct Subscribers {
+pub struct Subscribers {
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -50,6 +50,7 @@ impl Subscribers {
             .expect("notification IDs exhausted");
         registry.next_id = id;
         registry.callbacks.insert(id, Arc::clone(&callback));
+        drop(registry);
         Subscription {
             id,
             callback,
@@ -66,7 +67,9 @@ impl Subscribers {
 }
 
 /// Dropping this token revokes queued notifications and removes only its own
-/// registration. A callback already executing may finish; recipients that own
+/// registration.
+///
+/// A callback already executing may finish; recipients that own
 /// native resources must additionally serialize revocation with their work.
 #[must_use = "dropping the subscription unregisters its callback"]
 pub struct Subscription {

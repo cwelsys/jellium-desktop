@@ -100,8 +100,9 @@ pub fn hide() {
     set_mapped(false);
 }
 
-/// Video started or resumed. Leaves `raised_by_playback` alone rather than
-/// setting it: the flag already records whether the window was the user's or
+/// Video started or resumed.
+///
+/// Leaves `raised_by_playback` alone rather than setting it: the flag already records whether the window was the user's or
 /// playback's, and resuming does not change whose it is. Setting it here would
 /// make a window the user had open before hiding vanish when playback ends.
 pub fn handle_video_resumed() {
@@ -116,7 +117,7 @@ pub fn activate(token: Option<String>) {
         lease
             .platform()
             .window_visibility()
-            .is_some_and(|window| window.is_active())
+            .is_some_and(jfn_platform_abi::WindowVisibility::is_active)
     });
     match on_activate(hidden(), focused) {
         VisibilityAction::Show => present(token),

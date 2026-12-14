@@ -1,4 +1,4 @@
-//! StatusNotifierItem. ksni runs the D-Bus connection as a task on the tokio
+//! `StatusNotifierItem`. ksni runs the D-Bus connection as a task on the tokio
 //! runtime that spawned it; this module builds the item and forwards clicks to
 //! the registered callbacks.
 
@@ -10,7 +10,7 @@ use crate::Callbacks;
 const ICON_NAME: &str = "net.nullsum.JelliumDesktop";
 const TITLE: &str = "Jellium Desktop";
 
-pub(crate) struct JelliumTray {
+pub struct JelliumTray {
     pub(crate) callbacks: Callbacks,
 }
 
@@ -50,7 +50,7 @@ impl ksni::Tray for JelliumTray {
             StandardItem {
                 label: "Open Jellium Desktop".into(),
                 activate: Box::new(|this: &mut Self| {
-                    (this.callbacks.show)(ksni::current_xdg_activation_token())
+                    (this.callbacks.show)(ksni::current_xdg_activation_token());
                 }),
                 ..Default::default()
             }

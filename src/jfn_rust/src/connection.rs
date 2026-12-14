@@ -1,8 +1,8 @@
 //! App connection state, owned and updated by the shell actor.
 use jfn_cef::Navigation;
 use std::time::{Duration, Instant};
-pub(crate) const SPINNER_FLOOR: Duration = Duration::from_secs(1);
-pub(crate) const FADE: Duration = Duration::from_millis(500);
+pub const SPINNER_FLOOR: Duration = Duration::from_secs(1);
+pub const FADE: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 enum Request {
     CancelProbe,
@@ -71,17 +71,17 @@ enum Phase {
 
 impl Phase {
     /// The navigation this state names; `None` where it names none.
-    fn navigation(&self) -> Option<Navigation> {
+    const fn navigation(&self) -> Option<Navigation> {
         match self {
-            Phase::Loading { navigation, .. }
-            | Phase::Retiring { navigation, .. }
-            | Phase::Connected { navigation } => Some(*navigation),
-            Phase::Editing { .. } | Phase::Probing { .. } | Phase::Failed { .. } => None,
+            Self::Loading { navigation, .. }
+            | Self::Retiring { navigation, .. }
+            | Self::Connected { navigation } => Some(*navigation),
+            Self::Editing { .. } | Self::Probing { .. } | Self::Failed { .. } => None,
         }
     }
 }
 
-pub(crate) struct Connection {
+pub struct Connection {
     phase: Phase,
     cycles: u64,
     navigations: u64,
@@ -157,10 +157,10 @@ impl Connection {
     /// where it is: there is nothing to resolve.
     pub(crate) fn connect(&mut self) {
         let url = match &self.phase {
-            Phase::Editing { url } => url.clone(),
-            Phase::Probing { url, .. } => url.clone(),
             Phase::Loading { base, .. } => base.clone(),
-            Phase::Failed { url, .. } => url.clone(),
+            Phase::Editing { url } | Phase::Probing { url, .. } | Phase::Failed { url, .. } => {
+                url.clone()
+            }
             Phase::Retiring { .. } | Phase::Connected { .. } => jfn_config::server_url(),
         };
         if url.trim().is_empty() {
@@ -442,7 +442,7 @@ mod tests {
         assert!(connection.finish_navigation(id, now));
         assert!(!connection.finish_navigation(id, now + Duration::from_millis(1)));
         assert_eq!(connection.deadline(), Some(now + FADE));
-        connection.tick(now + FADE - Duration::from_millis(1));
+        connection.tick(now + FADE.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(connection.screen(), Screen::Retiring { .. }));
         connection.tick(now + FADE);
         assert!(matches!(connection.screen(), Screen::Gone));

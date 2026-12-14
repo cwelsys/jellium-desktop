@@ -2,13 +2,14 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zbus::Connection;
 use zbus::fdo;
 use zbus::interface;
@@ -17,7 +18,7 @@ use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use super::projection;
 use jfn_playback::sink_core;
-use jfn_playback::{MediaMetadata, PlaybackEvent, PlaybackEventKind, PlaybackSnapshot};
+use jfn_playback::{MediaMetadata, PlaybackEvent, PlaybackEventKind, PlaybackSnapshot, ScreenMode};
 
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 // MPRIS clients poll Position and every event moves it, so it is never
@@ -46,14 +47,6 @@ impl Content {
             can_go_next: false,
             can_go_previous: false,
         }
-    }
-}
-
-fn status_name(s: projection::MprisStatus) -> &'static str {
-    match s {
-        projection::MprisStatus::Playing => "Playing",
-        projection::MprisStatus::Paused => "Paused",
-        projection::MprisStatus::Stopped => "Stopped",
     }
 }
 
@@ -89,7 +82,9 @@ fn file_url(path: &Path) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 url.push(char::from(byte));
             }
-            _ => url.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(url, "%{byte:02X}");
+            }
         }
     }
     url
@@ -121,7 +116,8 @@ fn art_file_uri(data_uri: &str) -> String {
     }
 
     let url = file_url(&path);
-    if let Some(stale) = LAST_ART_FILE.lock().replace(path) {
+    let stale = LAST_ART_FILE.lock().replace(path);
+    if let Some(stale) = stale {
         let _ = fs::remove_file(stale);
     }
     url
@@ -189,9 +185,9 @@ impl State {
         })
     }
 
-    /// metadata_active=false -> clean transport while nothing is loaded.
+    /// `metadata_active=false` -> clean transport while nothing is loaded.
     fn visible_metadata(&self) -> HashMap<String, OwnedVariant> {
-        if self.derived().metadata_active {
+        if self.derived().loaded {
             metadata_to_dict(&self.content.metadata)
         } else {
             metadata_to_dict(&MediaMetadata::default())
@@ -203,78 +199,137 @@ impl State {
 // D-Bus interface impls
 // ============================================================================
 
-struct Root;
+struct Root {
+    /// The name MPRIS clients show for this player.
+    identity: &'static str,
+    /// What this player offers beyond playback control; it has no window
+    /// raise, quit or fullscreen path and no track list.
+    offers: Offers,
+    state: Arc<Mutex<State>>,
+}
+
+struct Offers {
+    window: WindowOffers,
+    track_list: bool,
+    uri_schemes: Vec<String>,
+    mime_types: Vec<String>,
+}
+
+/// What MPRIS clients may do to the window.
+struct WindowOffers {
+    raise: bool,
+    quit: bool,
+    set_fullscreen: bool,
+}
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
-    fn raise(&self) {}
-    fn quit(&self) {}
+    fn raise(&self) -> fdo::Result<()> {
+        Err(fdo::Error::NotSupported(format!(
+            "{} cannot raise its window",
+            self.identity
+        )))
+    }
+    fn quit(&self) -> fdo::Result<()> {
+        Err(fdo::Error::NotSupported(format!(
+            "{} cannot be quit over MPRIS",
+            self.identity
+        )))
+    }
 
     #[zbus(property)]
-    fn identity(&self) -> &str {
-        "Jellium Desktop"
+    const fn identity(&self) -> &'static str {
+        self.identity
     }
     #[zbus(property)]
-    fn can_quit(&self) -> bool {
-        false
+    const fn can_quit(&self) -> bool {
+        self.offers.window.quit
     }
     #[zbus(property)]
-    fn can_raise(&self) -> bool {
-        true
+    const fn can_raise(&self) -> bool {
+        self.offers.window.raise
     }
     #[zbus(property)]
-    fn can_set_fullscreen(&self) -> bool {
-        true
+    const fn can_set_fullscreen(&self) -> bool {
+        self.offers.window.set_fullscreen
     }
     #[zbus(property)]
     fn fullscreen(&self) -> bool {
-        false
+        matches!(
+            self.state.lock().snapshot.screen,
+            ScreenMode::Fullscreen { .. }
+        )
     }
     #[zbus(property)]
-    fn has_track_list(&self) -> bool {
-        false
+    const fn has_track_list(&self) -> bool {
+        self.offers.track_list
     }
     #[zbus(property)]
     fn supported_uri_schemes(&self) -> Vec<String> {
-        Vec::new()
+        self.offers.uri_schemes.clone()
     }
     #[zbus(property)]
     fn supported_mime_types(&self) -> Vec<String> {
-        Vec::new()
+        self.offers.mime_types.clone()
     }
 }
 
 struct Player {
     state: Arc<Mutex<State>>,
+    requests: UnboundedSender<Request>,
+    rates: RateRange,
+}
+
+/// What an MPRIS client asks of playback; the service loop carries it out.
+enum Request {
+    Transport(sink_core::MediaCommand),
+    SeekToMs(i64),
+    SetRate(f64),
+}
+
+/// The playback rates MPRIS clients may set.
+struct RateRange {
+    min: f64,
+    max: f64,
+}
+
+impl Player {
+    fn request(&self, request: Request) -> fdo::Result<()> {
+        self.requests
+            .send(request)
+            .map_err(|e| fdo::Error::Failed(format!("playback request: {e}")))
+    }
 }
 
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Player {
-    fn play(&self) {
-        sink_core::execute(sink_core::MediaCommand::Play)
+    fn play(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Play))
     }
-    fn pause(&self) {
-        sink_core::execute(sink_core::MediaCommand::Pause)
+    fn pause(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Pause))
     }
-    fn play_pause(&self) {
-        sink_core::execute(sink_core::MediaCommand::PlayPause)
+    fn play_pause(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::PlayPause))
     }
-    fn stop(&self) {
-        sink_core::execute(sink_core::MediaCommand::Stop)
+    fn stop(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Stop))
     }
-    fn next(&self) {
-        sink_core::execute(sink_core::MediaCommand::Next);
+    fn next(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Next))
     }
-    fn previous(&self) {
-        sink_core::execute(sink_core::MediaCommand::Previous);
+    fn previous(&self) -> fdo::Result<()> {
+        self.request(Request::Transport(sink_core::MediaCommand::Previous))
     }
-    fn seek(&self, offset: i64) {
+    fn seek(&self, offset: i64) -> fdo::Result<()> {
         let cur = self.state.lock().snapshot.position_us;
         let new_pos = (cur + offset).max(0);
-        sink_core::seek_to_ms(new_pos / 1000);
+        self.request(Request::SeekToMs(new_pos / 1000))
     }
-    fn set_position(&self, _track: ObjectPath<'_>, position_us: i64) {
-        sink_core::seek_to_ms(position_us / 1000);
+    fn set_position(&self, track: ObjectPath<'_>, position_us: i64) -> fdo::Result<()> {
+        // Seeking applies to the current track whatever path MPRIS names.
+        drop(track);
+        self.request(Request::SeekToMs(position_us / 1000))
     }
 
     #[zbus(signal)]
@@ -282,24 +337,30 @@ impl Player {
 
     #[zbus(property)]
     fn playback_status(&self) -> String {
-        status_name(self.state.lock().derived().status).to_string()
+        let status = self.state.lock().derived().status;
+        match status {
+            projection::MprisStatus::Playing => "Playing".to_string(),
+            projection::MprisStatus::Paused => "Paused".to_string(),
+            projection::MprisStatus::Stopped => "Stopped".to_string(),
+        }
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
         self.state.lock().derived().rate
     }
     #[zbus(property)]
-    fn set_rate(&self, value: f64) {
-        let clamped = value.clamp(0.25, 2.0);
-        jfn_mpv::api::jfn_mpv_set_speed(clamped);
+    fn set_rate(&self, value: f64) -> fdo::Result<()> {
+        self.request(Request::SetRate(
+            value.clamp(self.rates.min, self.rates.max),
+        ))
     }
     #[zbus(property)]
-    fn minimum_rate(&self) -> f64 {
-        0.25
+    const fn minimum_rate(&self) -> f64 {
+        self.rates.min
     }
     #[zbus(property)]
-    fn maximum_rate(&self) -> f64 {
-        2.0
+    const fn maximum_rate(&self) -> f64 {
+        self.rates.max
     }
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedVariant> {
@@ -323,7 +384,7 @@ impl Player {
     }
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        self.state.lock().derived().can_play
+        self.state.lock().derived().loaded
     }
     #[zbus(property)]
     fn can_pause(&self) -> bool {
@@ -335,11 +396,11 @@ impl Player {
     }
     #[zbus(property)]
     fn can_control(&self) -> bool {
-        self.state.lock().derived().can_control
+        self.state.lock().derived().loaded
     }
 }
 
-pub(crate) enum Work {
+pub enum Work {
     Start {
         service_name: String,
     },
@@ -375,7 +436,8 @@ async fn next_event(
     }
 }
 
-pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
+pub async fn run(mut rx: UnboundedReceiver<Work>) {
+    let (requests_tx, mut requests) = unbounded_channel();
     let mut bus: Option<Bus> = None;
     let mut events: Option<UnboundedReceiver<PlaybackEvent>> = None;
     loop {
@@ -386,7 +448,7 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
             work = rx.recv() => match work {
                 Some(Work::Start { service_name }) => {
                     if bus.is_none() {
-                        bus = connect(service_name).await;
+                        bus = connect(service_name, requests_tx.clone()).await;
                     }
                 }
                 Some(Work::Events(subscription)) => events = Some(subscription),
@@ -396,6 +458,11 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
                     }
                 }
                 None => break,
+            },
+            Some(request) = requests.recv() => match request {
+                Request::Transport(command) => sink_core::execute(command),
+                Request::SeekToMs(ms) => sink_core::seek_to_ms(ms),
+                Request::SetRate(rate) => jfn_mpv::api::jfn_mpv_set_speed(rate),
             },
             ev = next_event(&mut events) => match ev {
                 Some(ev) => {
@@ -413,26 +480,45 @@ pub(crate) async fn run(mut rx: UnboundedReceiver<Work>) {
     }
 }
 
-async fn connect(service_name: String) -> Option<Bus> {
+async fn connect(service_name: String, requests: UnboundedSender<Request>) -> Option<Bus> {
     let conn = match Connection::session().await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("mpris: session bus connect failed: {}", e);
+            eprintln!("mpris: session bus connect failed: {e}");
             return None;
         }
     };
 
-    if let Err(e) = conn.object_server().at(MPRIS_PATH, Root).await {
-        eprintln!("mpris: register root iface: {}", e);
+    let state = Arc::new(Mutex::new(State::fresh()));
+    let root = Root {
+        identity: "Jellium Desktop",
+        offers: Offers {
+            window: WindowOffers {
+                raise: false,
+                quit: false,
+                set_fullscreen: false,
+            },
+            track_list: false,
+            uri_schemes: Vec::new(),
+            mime_types: Vec::new(),
+        },
+        state: Arc::clone(&state),
+    };
+    if let Err(e) = conn.object_server().at(MPRIS_PATH, root).await {
+        eprintln!("mpris: register root iface: {e}");
         return None;
     }
 
-    let state = Arc::new(Mutex::new(State::fresh()));
     let player = Player {
         state: Arc::clone(&state),
+        requests,
+        rates: RateRange {
+            min: 0.25,
+            max: 2.0,
+        },
     };
     if let Err(e) = conn.object_server().at(MPRIS_PATH, player).await {
-        eprintln!("mpris: register player iface: {}", e);
+        eprintln!("mpris: register player iface: {e}");
         return None;
     }
 
@@ -456,10 +542,10 @@ async fn connect(service_name: String) -> Option<Bus> {
     };
 
     if let Err(e) = conn.request_name(service_name.as_str()).await {
-        eprintln!("mpris: request name {}: {}", service_name, e);
+        eprintln!("mpris: request name {service_name}: {e}");
         return None;
     }
-    eprintln!("mpris: registered as {}", service_name);
+    eprintln!("mpris: registered as {service_name}");
 
     Some(Bus {
         conn,
@@ -519,15 +605,16 @@ async fn handle_event(ev: &PlaybackEvent, bus: &mut Bus) {
             }
             // MPRIS Position is polled, not signaled. Snapshot already
             // refreshed above so the property getter returns latest value.
-            PlaybackEventKind::PositionChanged => {}
             // Duration ships inside metadata; bare DurationChanged from mpv
             // isn't surfaced to MPRIS.
-            PlaybackEventKind::DurationChanged => {}
-            PlaybackEventKind::MediaTypeChanged
+            PlaybackEventKind::PositionChanged
+            | PlaybackEventKind::DurationChanged
+            | PlaybackEventKind::MediaTypeChanged
             | PlaybackEventKind::FullscreenChanged
             | PlaybackEventKind::BufferedRangesChanged
             | PlaybackEventKind::DisplayHzChanged => {}
         }
+        drop(s);
     }
 
     if do_recompute && let Err(e) = emit_properties_changed(&bus.iface, &mut bus.last_props).await {
@@ -571,7 +658,7 @@ fn changed_properties<'a>(
     Ok(changed)
 }
 
-/// One PropertiesChanged carrying every property whose value moved, after
+/// One `PropertiesChanged` carrying every property whose value moved, after
 /// which `last` becomes the new baseline. Emits nothing when nothing moved.
 async fn emit_properties_changed(
     iface: &InterfaceRef<Player>,
@@ -650,7 +737,12 @@ mod tests {
 
         let art = art_file_uri("data:image/jpeg;base64,aGk=");
         assert!(art.starts_with("file:///"), "{art}");
-        assert!(art.ends_with(".jpeg"), "{art}");
+        assert!(
+            Path::new(&art)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jpeg")),
+            "{art}"
+        );
 
         let written = LAST_ART_FILE
             .lock()

@@ -1,4 +1,4 @@
-//! System-tray presence (StatusNotifierItem) and the window-visibility
+//! System-tray presence (`StatusNotifierItem`) and the window-visibility
 //! policy it drives.
 
 #![cfg(target_os = "linux")]
@@ -22,7 +22,7 @@ pub struct Callbacks {
 pub struct Tray(ksni::Handle<item::JelliumTray>);
 
 /// Registers the item on the calling tokio runtime. `None`, and a false
-/// through `callbacks.available`, means no StatusNotifierWatcher is on the bus
+/// through `callbacks.available`, means no `StatusNotifierWatcher` is on the bus
 /// and the caller must keep the window reachable.
 pub async fn start(callbacks: Callbacks) -> Option<Tray> {
     match (item::JelliumTray { callbacks }).spawn().await {

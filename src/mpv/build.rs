@@ -46,11 +46,11 @@ fn main() -> BuildResult<()> {
         // constants. Lets us access discriminants via `.0`, treat the enum
         // as a non-exhaustive set, and round-trip values from mpv that
         // don't match a known variant.
-        .newtype_enum("mpv_event_id")
-        .newtype_enum("mpv_format")
-        .newtype_enum("mpv_log_level")
-        .newtype_enum("mpv_error")
-        .newtype_enum("mpv_end_file_reason")
+        .constified_enum_module("mpv_event_id")
+        .constified_enum_module("mpv_format")
+        .constified_enum_module("mpv_log_level")
+        .constified_enum_module("mpv_error")
+        .constified_enum_module("mpv_end_file_reason")
         .derive_debug(true)
         .layout_tests(false)
         // mpv's client.h embeds C example code in doc comments. Carrying
@@ -120,10 +120,9 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
         .cloned()
         .ok_or_else(|| {
             format!(
-                "could not locate libavcodec/avcodec.h in any of: {:?}\n\
+                "could not locate libavcodec/avcodec.h in any of: {include_dirs:?}\n\
                  Set EXTERNAL_AVCODEC_DIR, EXTERNAL_MPV_DIR (with ffmpeg \
-                 headers under include/), or install libavcodec via pkg-config.",
-                include_dirs
+                 headers under include/), or install libavcodec via pkg-config."
             )
         })?;
     let header = header_dir.join("libavcodec/avcodec.h");
@@ -135,10 +134,13 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
         .allowlist_function("av_codec_is_decoder")
         .allowlist_function("avcodec_get_name")
         .allowlist_type("AVCodec")
-        .allowlist_type("AVCodecID")
         .allowlist_type("AVMediaType")
-        .newtype_enum("AVMediaType")
-        .newtype_enum("AVCodecID")
+        .constified_enum_module("AVMediaType")
+        // Hand-written in `capabilities.rs`: only the type is used, and
+        // bindgen would otherwise emit every codec-id constant.
+        .blocklist_type("AVCodecID")
+        .allowlist_type("AVClass")
+        .opaque_type("AVClass")
         .derive_debug(true)
         .layout_tests(false)
         .generate_comments(false)
@@ -208,9 +210,8 @@ fn locate_header(include_dirs: &[PathBuf]) -> BuildResult<PathBuf> {
         }
     }
     Err(format!(
-        "could not locate mpv/client.h in any of: {:?}\n\
-         Set JFN_MPV_INCLUDE_DIR, EXTERNAL_MPV_DIR, or install libmpv via pkg-config.",
-        include_dirs
+        "could not locate mpv/client.h in any of: {include_dirs:?}\n\
+         Set JFN_MPV_INCLUDE_DIR, EXTERNAL_MPV_DIR, or install libmpv via pkg-config."
     )
     .into())
 }

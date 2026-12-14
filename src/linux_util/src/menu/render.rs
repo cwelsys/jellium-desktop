@@ -29,7 +29,7 @@ pub struct MenuPalette {
 }
 
 impl MenuPalette {
-    pub const DEFAULT: MenuPalette = MenuPalette {
+    pub const DEFAULT: Self = Self {
         background: [0x2b, 0x2b, 0x2b],
         border: [0x55, 0x55, 0x55],
         hover: [0x3d, 0x3d, 0x3d],
@@ -49,7 +49,7 @@ fn sk([r, g, b]: [u8; 3]) -> SkColor {
     SkColor::from_rgba8(r, g, b, 0xff)
 }
 
-fn glyph([r, g, b]: [u8; 3]) -> Color {
+const fn glyph([r, g, b]: [u8; 3]) -> Color {
     Color::rgb(r, g, b)
 }
 
@@ -74,7 +74,7 @@ pub struct Layout {
 
 impl Layout {
     #[cfg(test)]
-    pub fn for_test(width: i32, height: i32, rows: Vec<Row>, selectable: Vec<usize>) -> Self {
+    pub const fn for_test(width: i32, height: i32, rows: Vec<Row>, selectable: Vec<usize>) -> Self {
         Self {
             width,
             height,
@@ -84,7 +84,7 @@ impl Layout {
         }
     }
 
-    pub fn contains(&self, x: i32, y: i32) -> bool {
+    pub const fn contains(&self, x: i32, y: i32) -> bool {
         x >= 0 && x < self.width && y >= 0 && y < self.height
     }
 
@@ -102,14 +102,15 @@ impl Layout {
         if self.selectable.is_empty() {
             return -1;
         }
-        let pos = self.selectable.iter().position(|&i| i as i32 == active);
+        let active = usize::try_from(active).ok();
+        let pos = self.selectable.iter().position(|&i| Some(i) == active);
         let next = match pos {
             Some(p) if forward => (p + 1) % self.selectable.len(),
             Some(p) => (p + self.selectable.len() - 1) % self.selectable.len(),
             None if forward => 0,
             None => self.selectable.len() - 1,
         };
-        self.selectable[next] as i32
+        i32::try_from(self.selectable[next]).unwrap_or(-1)
     }
 }
 
@@ -136,7 +137,7 @@ impl Fonts {
         }
     }
 
-    fn shape(&mut self, text: &str, font_px: f32) -> Buffer {
+    fn shape(text: &str, font_px: f32) -> Buffer {
         with_font_system(|system| {
             let mut buf = Buffer::new(system, Metrics::new(font_px, font_px * 1.3));
             buf.set_size(None, None);
@@ -150,13 +151,6 @@ impl Fonts {
             buf
         })
     }
-
-    fn text_width(&mut self, text: &str, font_px: f32) -> f32 {
-        self.shape(text, font_px)
-            .layout_runs()
-            .map(|r| r.line_w)
-            .fold(0.0_f32, f32::max)
-    }
 }
 
 impl Default for Fonts {
@@ -165,11 +159,7 @@ impl Default for Fonts {
     }
 }
 
-pub fn layout(
-    fonts: &mut Fonts,
-    items: &[MenuItem],
-    scale: Scale,
-) -> Result<Layout, Unrepresentable> {
+pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentable> {
     let s = scale.as_f32();
     let font_px = FONT_PX * s;
     let row_h = scale.to_physical(ROW_H)?;
@@ -177,10 +167,15 @@ pub fn layout(
     let pad_y = scale.to_physical(PAD_Y)?;
     let text_w_budget = (PAD_X + PAD_RIGHT) * s;
 
-    let mut max_text = MIN_W * s - text_w_budget;
+    let mut max_text = MIN_W.mul_add(s, -text_w_budget);
     for it in items {
         if !it.separator {
-            max_text = max_text.max(fonts.text_width(&it.label, font_px));
+            max_text = max_text.max(
+                Fonts::shape(&it.label, font_px)
+                    .layout_runs()
+                    .map(|r| r.line_w)
+                    .fold(0.0_f32, f32::max),
+            );
         }
     }
     let width = (max_text + text_w_budget).ceil() as i32;
@@ -251,7 +246,7 @@ pub fn paint(
             if let Some(rect) = Rect::from_xywh(
                 pad_x,
                 row.y as f32 + row.h as f32 / 2.0,
-                w - 2.0 * pad_x,
+                2.0f32.mul_add(-pad_x, w),
                 (1.0 * s).max(1.0),
             ) {
                 let mut p = Paint::default();
@@ -261,7 +256,7 @@ pub fn paint(
             continue;
         }
 
-        if row.item as i32 == active
+        if usize::try_from(active).is_ok_and(|active| active == row.item)
             && let Some(rect) = Rect::from_xywh(1.0, row.y as f32, w - 2.0, row.h as f32)
         {
             let mut p = Paint::default();
@@ -290,100 +285,44 @@ fn draw_text(
     oy: f32,
     color: Color,
 ) {
-    let buf = fonts.shape(text, font_px);
-    let pw = pm.width() as i32;
-    let ph = pm.height() as i32;
-    let pixels = pm.pixels_mut();
-    let runs: Vec<_> = buf.layout_runs().collect();
-    for run in runs {
-        let glyphs: Vec<_> = run.glyphs.to_vec();
-        for glyph in &glyphs {
-            let phys = glyph.physical((ox, oy + run.line_y), 1.0);
-            let img =
-                with_font_system(|system| fonts.cache.get_image(system, phys.cache_key).clone());
-            let Some(img) = img.as_ref() else {
-                continue;
+    let mut buf = Fonts::shape(text, font_px);
+    let mut paint = Paint::default();
+    with_font_system(|system| {
+        buf.draw(system, &mut fonts.cache, color, |x, y, w, h, c| {
+            let Some(rect) = Rect::from_xywh(x as f32 + ox, y as f32 + oy, w as f32, h as f32)
+            else {
+                return;
             };
-            if img.data.is_empty() {
-                continue;
-            }
-            let gx = phys.x + img.placement.left;
-            let gy = phys.y - img.placement.top;
-            blend_coverage(
-                pixels,
-                pw,
-                ph,
-                &img.data,
-                img.placement.width as i32,
-                img.placement.height as i32,
-                gx,
-                gy,
-                color,
-            );
-        }
-    }
+            paint.set_color_rgba8(c.r(), c.g(), c.b(), c.a());
+            pm.fill_rect(rect, &paint, Transform::identity(), None);
+        });
+    });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn blend_coverage(
-    pixels: &mut [tiny_skia::PremultipliedColorU8],
-    pw: i32,
-    ph: i32,
-    coverage: &[u8],
-    cw: i32,
-    ch: i32,
-    ox: i32,
-    oy: i32,
-    color: Color,
-) {
-    let (cr, cg, cb) = (color.r() as u32, color.g() as u32, color.b() as u32);
-    for row in 0..ch {
-        let py = oy + row;
-        if py < 0 || py >= ph {
-            continue;
-        }
-        for col in 0..cw {
-            let px = ox + col;
-            if px < 0 || px >= pw {
-                continue;
-            }
-            let a = coverage[(row * cw + col) as usize] as u32;
-            if a == 0 {
-                continue;
-            }
-            let idx = (py * pw + px) as usize;
-            let dst = pixels[idx];
-            let inv = 255 - a;
-            let nr = (cr * a + dst.red() as u32 * inv) / 255;
-            let ng = (cg * a + dst.green() as u32 * inv) / 255;
-            let nb = (cb * a + dst.blue() as u32 * inv) / 255;
-            let na = a + dst.alpha() as u32 * inv / 255;
-            if let Some(p) =
-                tiny_skia::PremultipliedColorU8::from_rgba(nr as u8, ng as u8, nb as u8, na as u8)
-            {
-                pixels[idx] = p;
-            }
-        }
-    }
-}
-
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+fn rounded_rect(
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Option<tiny_skia::Path> {
+    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let (right, bottom) = (left + width, top + height);
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.move_to(left + radius, top);
+    pb.line_to(right - radius, top);
+    pb.quad_to(right, top, right, top + radius);
+    pb.line_to(right, bottom - radius);
+    pb.quad_to(right, bottom, right - radius, bottom);
+    pb.line_to(left + radius, bottom);
+    pb.quad_to(left, bottom, left, bottom - radius);
+    pb.line_to(left, top + radius);
+    pb.quad_to(left, top, left + radius, top);
     pb.close();
     pb.finish()
 }
 
-/// Writes premultiplied BGRA (wl_shm ARGB8888 little-endian, X11 ARGB32), and
+/// Writes premultiplied BGRA (`wl_shm` ARGB8888 little-endian, X11 ARGB32), and
 /// copies `min(dst.len(), pm.width() * pm.height() * 4)` bytes.
 pub fn blit_bgra(pm: &Pixmap, dst: &mut [u8]) {
     let (out, _) = dst.as_chunks_mut::<4>();

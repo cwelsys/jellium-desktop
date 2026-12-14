@@ -1,5 +1,4 @@
 //! The process's one refresh interval, reported by the platform.
-
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,25 +26,23 @@ impl RefreshRate {
     ///
     /// `None` when `hz` is not finite or not greater than zero, and when the
     /// period it names is under one nanosecond.
-    pub fn from_hz(hz: f64) -> Option<RefreshRate> {
+    #[must_use]
+    pub fn from_hz(hz: f64) -> Option<Self> {
         if !hz.is_finite() || hz <= 0.0 {
             return None;
         }
-        let millihertz = (hz * MILLIHERTZ_PER_HERTZ).floor() as i128;
-        let millihertz = if (hz * MILLIHERTZ_PER_HERTZ) - millihertz as f64 >= 0.5 {
-            millihertz + 1
-        } else {
-            millihertz
-        };
-        RefreshRate::from_millihertz_u128(u128::try_from(millihertz).ok()?)
+        // `round` is half away from zero, which is half up for a positive `hz`.
+        let millihertz = (hz * MILLIHERTZ_PER_HERTZ).round() as u128;
+        Self::from_millihertz_u128(millihertz)
     }
 
     /// `None` for a rate at or below zero.
-    pub fn from_millihertz(mhz: i32) -> Option<RefreshRate> {
-        RefreshRate::from_millihertz_u128(u128::try_from(mhz).ok()?)
+    #[must_use]
+    pub fn from_millihertz(mhz: i32) -> Option<Self> {
+        Self::from_millihertz_u128(u128::try_from(mhz).ok()?)
     }
 
-    fn from_millihertz_u128(mhz: u128) -> Option<RefreshRate> {
+    fn from_millihertz_u128(mhz: u128) -> Option<Self> {
         if mhz > NANOS_PER_SECOND_MILLIHERTZ {
             return None;
         }
@@ -53,17 +50,19 @@ impl RefreshRate {
     }
 
     /// This rate in exact millihertz.
-    pub fn millihertz(self) -> u64 {
+    #[must_use]
+    pub const fn millihertz(self) -> u64 {
         self.0.get()
     }
 
     /// The frame period this rate names: one second divided by the rate,
     /// integer round-half-up in nanoseconds. The only place a period is
     /// derived from a rate.
+    #[must_use]
     pub fn period(self) -> Duration {
         let den = u128::from(self.0.get());
         let nanos = (NANOS_PER_SECOND_MILLIHERTZ * 2 + den) / (den * 2);
-        Duration::from_nanos(nanos as u64)
+        Duration::from_nanos_u128(nanos)
     }
 }
 
@@ -77,10 +76,10 @@ pub enum RefreshSource {
 }
 
 impl RefreshSource {
-    fn rank(self) -> u8 {
+    const fn rank(self) -> u8 {
         match self {
-            RefreshSource::MpvDisplayFps => 1,
-            RefreshSource::OutputMode => 2,
+            Self::MpvDisplayFps => 1,
+            Self::OutputMode => 2,
         }
     }
 }
@@ -108,8 +107,10 @@ pub fn subscribe(on_change: fn()) -> Subscription {
 /// Publishes the period `rate` names as the display's refresh, keeping the
 /// highest-ranked source reported so far.
 pub fn report_refresh(source: RefreshSource, rate: RefreshRate) {
-    let nanos = rate.period().as_nanos();
-    if nanos == 0 || nanos > u128::from(u64::MAX) {
+    let Ok(nanos) = u64::try_from(rate.period().as_nanos()) else {
+        return;
+    };
+    if nanos == 0 {
         return;
     }
     let changed = {
@@ -117,21 +118,14 @@ pub fn report_refresh(source: RefreshSource, rate: RefreshRate) {
         if SOURCE_RANK.load(Ordering::Relaxed) > source.rank() {
             return;
         }
-        let nanos = nanos as u64;
         let changed = INTERVAL_NANOS.swap(nanos, Ordering::Relaxed) != nanos;
         RATE_MILLIHERTZ.store(rate.millihertz(), Ordering::Relaxed);
         SOURCE_RANK.store(source.rank(), Ordering::Relaxed);
         changed
     };
     if changed {
-        notify();
+        SUBSCRIBERS.notify();
     }
-}
-
-/// Runs every subscriber with the publish lock released: each one reads the
-/// interval back.
-fn notify() {
-    SUBSCRIBERS.notify();
 }
 
 /// The highest-ranked refresh rate published so far, or `None` while no

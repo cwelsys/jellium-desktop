@@ -11,7 +11,9 @@ use jfn_platform_abi::{DisplayBackend, Platform};
 /// Install the backend on OSes with a single compile-time backend
 /// (Windows, macOS). Must run before CEF subprocess dispatch: CEF subprocesses
 /// bail out of the browser-process flow but may still query the
-/// platform. No-op on Linux ([`install_from_cli`] runs there instead).
+/// platform. Linux has no early install ([`install_from_cli`] runs there
+/// instead).
+#[cfg(not(target_os = "linux"))]
 pub fn install_early() {
     #[cfg(target_os = "windows")]
     {

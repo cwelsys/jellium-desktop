@@ -6,7 +6,7 @@ use jfn_platform_abi::{
     MenuDelivery, MenuItem, MenuKind, MenuOpenError, MenuRequest, MenuSelection, WindowPoint,
 };
 
-use crate::shell::actor::{Target, Work};
+use crate::shell::actor::{Input, Target};
 use crate::shell::fields::Snapshot;
 use crate::shell::lang::Strings;
 
@@ -25,71 +25,73 @@ pub enum Item {
 }
 
 impl Item {
-    pub const ALL: [Item; 6] = [
-        Item::Undo,
-        Item::Redo,
-        Item::Cut,
-        Item::Copy,
-        Item::Paste,
-        Item::SelectAll,
+    pub const ALL: [Self; 6] = [
+        Self::Undo,
+        Self::Redo,
+        Self::Cut,
+        Self::Copy,
+        Self::Paste,
+        Self::SelectAll,
     ];
 
-    pub fn command(self) -> jfn_input::EditCommand {
+    #[must_use]
+    pub const fn command(self) -> jfn_input::EditCommand {
         use jfn_input::EditCommand as E;
         match self {
-            Item::Undo => E::Undo,
-            Item::Redo => E::Redo,
-            Item::Cut => E::Cut,
-            Item::Copy => E::Copy,
-            Item::Paste => E::Paste,
-            Item::SelectAll => E::SelectAll,
+            Self::Undo => E::Undo,
+            Self::Redo => E::Redo,
+            Self::Cut => E::Cut,
+            Self::Copy => E::Copy,
+            Self::Paste => E::Paste,
+            Self::SelectAll => E::SelectAll,
         }
     }
 
-    pub fn label(self, strings: &Strings) -> &'static str {
+    #[must_use]
+    pub const fn label(self, strings: &Strings) -> &'static str {
         match self {
-            Item::Undo => strings.undo,
-            Item::Redo => strings.redo,
-            Item::Cut => strings.cut,
-            Item::Copy => strings.copy,
-            Item::Paste => strings.paste,
-            Item::SelectAll => strings.select_all,
+            Self::Undo => strings.undo,
+            Self::Redo => strings.redo,
+            Self::Cut => strings.cut,
+            Self::Copy => strings.copy,
+            Self::Paste => strings.paste,
+            Self::SelectAll => strings.select_all,
         }
     }
 
     /// Enabled exactly when it would change something; Paste always.
+    #[must_use]
     pub fn enabled(self, field: &Snapshot) -> bool {
-        let edit = field.edit_state();
+        let edit = field.edit;
         match self {
-            Item::Undo => edit.undo,
-            Item::Redo => edit.redo,
-            Item::Cut => edit.cut,
-            Item::Copy => edit.copy,
-            Item::Paste => true,
-            Item::SelectAll => edit.select_all,
+            Self::Undo => edit.undo,
+            Self::Redo => edit.redo,
+            Self::Cut | Self::Copy => edit.text == jfn_input::FieldText::Selected,
+            Self::Paste => true,
+            Self::SelectAll => edit.text != jfn_input::FieldText::Empty,
         }
     }
 
-    fn id(self) -> c_int {
+    const fn id(self) -> c_int {
         MENU_ID_EDIT_FIRST
             + match self {
-                Item::Undo => 0,
-                Item::Redo => 1,
-                Item::Cut => 2,
-                Item::Copy => 3,
-                Item::Paste => 4,
-                Item::SelectAll => 5,
+                Self::Undo => 0,
+                Self::Redo => 1,
+                Self::Cut => 2,
+                Self::Copy => 3,
+                Self::Paste => 4,
+                Self::SelectAll => 5,
             }
-    }
-
-    fn from_id(id: c_int) -> Option<Item> {
-        Item::ALL.into_iter().find(|item| item.id() == id)
     }
 }
 
 /// Raises the edit menu for `field` at `anchor`, in window coordinates. A
-/// selection posts [`crate::shell::actor::Work::EditAt`] naming `field`; a dismissal
+/// selection posts [`crate::shell::actor::Input::EditAt`] naming `field`; a dismissal
 /// posts nothing. No accelerator text is drawn.
+///
+/// # Errors
+///
+/// Returns a [`MenuOpenError`] when the host menu cannot be opened.
 pub fn open_edit(
     field: &Snapshot,
     anchor: WindowPoint,
@@ -119,10 +121,10 @@ pub fn open_edit(
         width: 0,
         initial: jfn_platform_abi::MENU_DISMISSED,
         on_selected: MenuSelection::new(move |selected| {
-            let Some(item) = Item::from_id(selected) else {
+            let Some(item) = Item::ALL.into_iter().find(|item| item.id() == selected) else {
                 return;
             };
-            crate::shell::post(Work::EditAt {
+            crate::shell::post(Input::EditAt {
                 field: Target::Named(id),
                 command: item.command(),
             });
@@ -138,9 +140,15 @@ mod tests {
     fn edit_command_ids_round_trip_without_using_native_cancellation_ids() {
         for item in Item::ALL {
             assert!(item.id() > 0, "Windows reserves zero for cancellation");
-            assert_eq!(Item::from_id(item.id()), Some(item));
+            assert_ne!(item.id(), jfn_platform_abi::MENU_DISMISSED);
+            assert_eq!(
+                Item::ALL
+                    .into_iter()
+                    .filter(|other| other.id() == item.id())
+                    .count(),
+                1,
+                "ids select exactly one command"
+            );
         }
-        assert_eq!(Item::from_id(0), None);
-        assert_eq!(Item::from_id(jfn_platform_abi::MENU_DISMISSED), None);
     }
 }

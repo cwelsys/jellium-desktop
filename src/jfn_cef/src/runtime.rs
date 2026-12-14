@@ -32,7 +32,7 @@ pub enum LoadError {
 ///
 /// The library stays loaded until process exit: CEF's global thunk table and
 /// native reference-counted objects can outlive application teardown. Dropping
-/// this handle neither unloads the library nor calls CefShutdown.
+/// this handle neither unloads the library nor calls `CefShutdown`.
 ///
 /// ```compile_fail
 /// fn move_to_worker(runtime: jfn_cef::LoadedCef) {
@@ -46,13 +46,16 @@ pub struct LoadedCef {
 }
 
 /// Only this module constructs proof that native entry points are available.
-pub(crate) struct LibraryLoaded {
+pub struct LibraryLoaded {
     _private: (),
 }
 
 static CLAIMED: OnceLock<()> = OnceLock::new();
 
 impl LoadedCef {
+    /// # Errors
+    /// Fails when CEF is loaded off the main thread or twice, its framework
+    /// cannot be located or loaded, or its version cannot be discovered.
     pub fn load() -> Result<Self, LoadError> {
         #[cfg(target_os = "macos")]
         {
@@ -75,7 +78,7 @@ impl LoadedCef {
             CLAIMED
                 .set(())
                 .map_err(|()| LoadError::BootstrapAlreadyClaimed)?;
-            Self::from_library(LibraryLoaded { _private: () })
+            Self::from_library(&LibraryLoaded { _private: () })
         }
     }
 
@@ -107,17 +110,18 @@ impl LoadedCef {
         if unsafe { cef::load_library(Some(&*path.as_ptr().cast())) } != 1 {
             return Err(LoadError::Framework(resolved));
         }
-        Self::from_library(LibraryLoaded { _private: () })
+        Self::from_library(&LibraryLoaded { _private: () })
     }
 
-    fn from_library(library: LibraryLoaded) -> Result<Self, LoadError> {
+    fn from_library(library: &LibraryLoaded) -> Result<Self, LoadError> {
         Ok(Self {
-            version: crate::version::probe(&library)?,
+            version: crate::version::probe(library)?,
             _thread: PhantomData,
         })
     }
 
-    pub fn version(&self) -> &CefVersion {
+    #[must_use]
+    pub const fn version(&self) -> &CefVersion {
         &self.version
     }
 }
@@ -142,7 +146,7 @@ pub enum LogSeverity {
     Error,
 }
 impl LogSeverity {
-    pub(crate) fn native(self) -> cef::LogSeverity {
+    pub(crate) const fn native(self) -> cef::LogSeverity {
         match self {
             Self::Verbose => cef::LogSeverity::VERBOSE,
             Self::Info => cef::LogSeverity::INFO,
@@ -222,7 +226,7 @@ struct DispatchState {
     phase: SessionState,
     in_flight: usize,
 }
-pub(crate) struct Session {
+pub struct Session {
     dispatch_state: parking_lot::Mutex<DispatchState>,
     /// Notified when the last issued permit is returned.
     idle: tokio::sync::Notify,
@@ -309,6 +313,7 @@ impl Session {
             return None;
         }
         state.in_flight += 1;
+        drop(state);
         Some(DispatchPermit(self))
     }
     pub(crate) fn dispatch<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
@@ -376,7 +381,9 @@ impl Session {
 #[error("CEF browser drain was not confirmed")]
 pub struct ShutdownError;
 
-/// Initialized CEF remains pinned on abandoned/failed shutdown. Its retained
+/// Initialized CEF remains pinned on abandoned/failed shutdown.
+///
+/// Its retained
 /// platform lease prevents backend cleanup. Application rollback calls shutdown
 /// explicitly; arbitrary Drop cannot safely pump and drain native browsers.
 #[must_use = "CEF requires explicit shutdown after confirmed browser drain"]
@@ -388,6 +395,7 @@ pub struct InitializedCef {
 }
 
 impl LoadedCef {
+    #[must_use]
     pub fn dispatch(self) -> ProcessDispatch {
         let code = crate::ffi::jfn_cef_start(&self);
         if code >= 0 {
@@ -408,25 +416,29 @@ impl<T> Drop for InitializationPin<T> {
 }
 
 impl BrowserCef {
-    pub fn version(&self) -> &CefVersion {
+    #[must_use]
+    pub const fn version(&self) -> &CefVersion {
         self.loaded.version()
     }
 
     /// Borrows the platform, so on failure the caller still owns its cleanup. A
     /// platform lease is held throughout; an unwind out of native startup keeps
     /// it until exit.
+    /// # Errors
+    /// Fails when the CEF paths cannot be resolved, CEF initialization fails,
+    /// or CEF rejects the readiness task.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
         gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
         rt: &tokio::runtime::Handle,
-        options: InitOptions,
+        options: &InitOptions,
     ) -> Result<InitializedCef, InitError> {
         let session = Session::new(rt);
         // Keeps the lease if native startup unwinds.
         let mut pin = InitializationPin(Some(platform.lease()));
         let result =
-            crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), gpu, &options);
+            crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), gpu, options);
         let lease = pin.0.take().ok_or(InitError::Native)?;
         result?;
         Ok(InitializedCef {
@@ -440,6 +452,8 @@ impl BrowserCef {
 
 impl InitializedCef {
     /// Retains ownership on failure so the caller can retry browser drain.
+    /// # Errors
+    /// Fails when the browser drain is not confirmed.
     pub async fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
         if self.shutdown_complete {
             return Ok(());

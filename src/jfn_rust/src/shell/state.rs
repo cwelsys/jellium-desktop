@@ -6,19 +6,23 @@ pub struct ChromeInputs {
     pub osd_visible: bool,
 }
 
-pub fn titlebar_interactive(inputs: ChromeInputs) -> bool {
+#[must_use]
+pub const fn titlebar_interactive(inputs: ChromeInputs) -> bool {
     !inputs.video_active || inputs.osd_visible
 }
 
-pub fn titlebar_shown(web_top: c_int, inputs: ChromeInputs) -> bool {
+#[must_use]
+pub const fn titlebar_shown(web_top: c_int, inputs: ChromeInputs) -> bool {
     web_top > 0 && titlebar_interactive(inputs)
 }
 
-pub fn overlay_visible(modal_occupied: bool, titlebar_shown: bool) -> bool {
+#[must_use]
+pub const fn overlay_visible(modal_occupied: bool, titlebar_shown: bool) -> bool {
     modal_occupied || titlebar_shown
 }
 
-pub fn shell_state(inputs: ChromeInputs, modal_open: bool) -> jfn_input::ShellState {
+#[must_use]
+pub const fn shell_state(inputs: ChromeInputs, modal_open: bool) -> jfn_input::ShellState {
     jfn_input::ShellState {
         modal_open,
         titlebar_interactive: titlebar_interactive(inputs),

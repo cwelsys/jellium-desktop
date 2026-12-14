@@ -10,6 +10,7 @@ use crate::FrameSize;
 /// The variant also fixes the size policy — see [`crate::painter::SizePolicy`]
 /// — because whether the swapchain *is* the window is a property of the target,
 /// not a caller preference.
+#[derive(Clone, Copy)]
 pub enum WindowTarget {
     /// X11 (xcb) — `connection` is an `xcb_connection_t*`, `window` is the XID.
     /// `visual` is the ARGB visual ID. `screen` is the screen index.
@@ -43,7 +44,7 @@ pub enum WindowTarget {
 /// never public: callers say what a frame *is* by picking the present method
 /// they call, which is the same information.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum PaintMode {
+pub enum PaintMode {
     /// Frames arrive as a platform shared-buffer handle.
     Shared,
     /// Frames arrive as CPU pixels, uploaded here.
@@ -56,8 +57,9 @@ pub(crate) enum PaintMode {
 pub struct Presented(());
 
 impl Presented {
-    pub fn issued() -> Presented {
-        Presented(())
+    #[must_use]
+    pub const fn issued() -> Self {
+        Self(())
     }
 }
 
@@ -71,8 +73,8 @@ impl Presented {
 pub struct Deferred(());
 
 impl Deferred {
-    pub fn new() -> Deferred {
-        Deferred(())
+    pub const fn new() -> Self {
+        Self(())
     }
 
     /// One refresh interval from now, or `None` where the display reports no
@@ -80,14 +82,15 @@ impl Deferred {
     ///
     /// Sooner than one interval is a spin on a compositor that has not moved,
     /// later is a visibly late frame.
+    #[must_use]
     pub fn retry_at(self) -> Option<Instant> {
         crate::refresh::refresh_interval().map(|interval| Instant::now() + interval)
     }
 }
 
 impl Default for Deferred {
-    fn default() -> Deferred {
-        Deferred::new()
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -106,7 +109,8 @@ impl DamageRect {
     /// The part of the rect inside a `width` x `height` buffer; `None` when
     /// nothing is. Clamped in i64 so a producer-supplied `x + w` / `y + h`
     /// cannot overflow i32.
-    pub fn clamped(self, width: i32, height: i32) -> Option<DamageRect> {
+    #[must_use]
+    pub fn clamped(self, width: i32, height: i32) -> Option<Self> {
         let x0 = i64::from(self.x).max(0);
         let y0 = i64::from(self.y).max(0);
         let x1 = (i64::from(self.x) + i64::from(self.w)).min(i64::from(width));
@@ -114,17 +118,19 @@ impl DamageRect {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
-        Some(DamageRect {
-            x: x0 as i32,
-            y: y0 as i32,
-            w: (x1 - x0) as i32,
-            h: (y1 - y0) as i32,
+        Some(Self {
+            x: i32::try_from(x0).ok()?,
+            y: i32::try_from(y0).ok()?,
+            w: i32::try_from(x1 - x0).ok()?,
+            h: i32::try_from(y1 - y0).ok()?,
         })
     }
 }
 
 /// `bgra` must cover every row: at least `(size.h - 1) * stride + size.w * 4`
-/// bytes, with `stride >= size.w * 4`. [`crate::Surface::present_pixels`]
+/// bytes, with `stride >= size.w * 4`.
+///
+/// [`crate::Surface::present_pixels`]
 /// rejects a frame that does not (as an error, not a panic), so a producer
 /// bug cannot
 /// read out of bounds.

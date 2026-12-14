@@ -1,6 +1,7 @@
-//! Adapters wiring [`crate::ingest`] to the rest of the world:
-//! the global [`IngestState`], entry points for the mpv event thread,
-//! and the side-channel callbacks (display scale, window pixels,
+//! Adapters wiring [`crate::ingest`] to the rest of the world.
+//!
+//! These are the global [`IngestState`], entry points for the mpv event
+//! thread, and the side-channel callbacks (display scale, window pixels,
 //! shutdown) that don't flow through the coordinator queue.
 
 use std::sync::OnceLock;
@@ -86,6 +87,7 @@ async fn rebind_window(replaced: Option<i64>) {
 
 /// Last known window extent — coherent (logical, physical, scale) from
 /// the most recent osd-dimensions digest.
+#[must_use]
 pub fn jfn_playback_window_extent() -> Option<jfn_platform_abi::WindowExtent> {
     state().window_extent()
 }
@@ -93,10 +95,14 @@ pub fn jfn_playback_window_extent() -> Option<jfn_platform_abi::WindowExtent> {
 /// mpv's native window handle (`window-id`) as last observed. `None` before
 /// mpv's VO has created its window, and on backends where mpv embeds into a
 /// host window.
+#[must_use]
 pub fn jfn_playback_window_id() -> Option<i64> {
     state().window_id()
 }
 
+/// # Errors
+/// Fails when the event's window dimensions or scale do not name a window
+/// extent.
 pub async fn jfn_playback_ingest_mpv_event_owned(
     event: &Event,
     platform: &dyn jfn_platform_abi::Platform,
@@ -107,6 +113,9 @@ pub async fn jfn_playback_ingest_mpv_event_owned(
     Ok(flags)
 }
 
+/// # Errors
+/// Fails when the window state cannot be read, other than a window not yet
+/// existing or stating no web offset, or when ingesting it fails.
 pub fn jfn_playback_reconcile_window_mode() -> Result<(), WindowModeError> {
     match reconcile_window_mode() {
         Err(WindowModeError::WindowState(
@@ -149,17 +158,21 @@ fn post_window_mode(fullscreen: bool, maximized: bool) -> Result<(), IngestError
 // State accessors mirroring the legacy `mpv::*` getters
 // ---------------------------------------------------------------------
 
+#[must_use]
 pub fn jfn_playback_fullscreen() -> bool {
     state().fullscreen()
 }
 
+#[must_use]
 pub fn jfn_playback_window_maximized() -> bool {
     state().window_maximized()
 }
 
 /// Rebuilds the window extent from the scale the platform reports now and
 /// the host's current logical content size, then wakes the window-changed
-/// subscribers. `false` when neither a logical content size nor a stored
+/// subscribers.
+///
+/// `false` when neither a logical content size nor a stored
 /// extent is available.
 #[derive(Debug, thiserror::Error)]
 pub enum RescaleError {
@@ -169,6 +182,8 @@ pub enum RescaleError {
     Extent(#[from] ExtentError),
 }
 
+/// # Errors
+/// Fails when the platform reports no scale or the size names no extent at it.
 pub fn jfn_playback_rescale_window_extent() -> Result<bool, RescaleError> {
     let Some(lease) = jfn_platform_abi::try_lease() else {
         return Ok(false);
@@ -187,6 +202,7 @@ pub fn jfn_playback_rescale_window_extent() -> Result<bool, RescaleError> {
     Ok(true)
 }
 
+#[must_use]
 pub fn jfn_playback_display_hz() -> f64 {
     state().display_hz()
 }
@@ -209,7 +225,9 @@ pub const BACKEND_X11: u8 = jfn_platform_abi::DisplayBackend::X11 as u8;
 pub const BACKEND_WINDOWS: u8 = jfn_platform_abi::DisplayBackend::Windows as u8;
 
 /// Register the property observations whose IDs are dispatched by the
-/// ingest layer. Backend selection skips `osd-dimensions`, `fullscreen`,
+/// ingest layer.
+///
+/// Backend selection skips `osd-dimensions`, `fullscreen`,
 /// `window-maximized` and `window-id` on Wayland, X11 and Windows — the
 /// app owns the toplevel there, so the host window feeds dims and mode through the native
 /// [`jfn_platform_abi::WindowSource`] (via `notify_window_changed` →
@@ -219,8 +237,12 @@ pub const BACKEND_WINDOWS: u8 = jfn_platform_abi::DisplayBackend::Windows as u8;
 ///
 /// Requires `jfn_mpv_handle_init` to have succeeded; returns false if
 /// the handle is missing.
+#[must_use]
 pub fn jfn_playback_observe_mpv_properties(backend: u8) -> bool {
-    use crate::ingest::observe_id::*;
+    use crate::ingest::observe_id::{
+        CACHE_STATE, CORE_IDLE, DISPLAY_FPS, DURATION, FULLSCREEN, OSD_DIMS, PAUSE,
+        PAUSED_FOR_CACHE, SEEKING, SPEED, TIME_POS, VIDEO_FRAME_INFO, WINDOW_ID, WINDOW_MAX,
+    };
     use jfn_mpv::sys::mpv_format;
 
     let Some(raw) = jfn_mpv::boot::current_raw_handle() else {
@@ -229,7 +251,7 @@ pub fn jfn_playback_observe_mpv_properties(backend: u8) -> bool {
 
     // window-id precedes osd-dimensions so the platform's window handle
     // resolves before the first digest asks the platform for scale.
-    let pairs: &[(u64, &std::ffi::CStr, mpv_format)] = &[
+    let pairs: &[(u64, &std::ffi::CStr, mpv_format::Type)] = &[
         (WINDOW_ID, c"window-id", mpv_format::MPV_FORMAT_INT64),
         (OSD_DIMS, c"osd-dimensions", mpv_format::MPV_FORMAT_NODE),
         (FULLSCREEN, c"fullscreen", mpv_format::MPV_FORMAT_FLAG),
@@ -284,7 +306,7 @@ pub fn jfn_playback_seed_display_hz_sync() {
             raw,
             c"display-fps".as_ptr(),
             jfn_mpv::sys::mpv_format::MPV_FORMAT_DOUBLE,
-            &mut fps as *mut _ as *mut std::ffi::c_void,
+            (&raw mut fps).cast::<std::ffi::c_void>(),
         )
     };
     if rc >= 0 && fps > 0.0 {
@@ -330,23 +352,14 @@ pub fn jfn_playback_set_shutdown_handler<F: Fn() + Send + Sync + 'static>(cb: F)
     *shutdown_handler_slot().lock() = Some(Box::new(cb));
 }
 
-fn invoke_fullscreen_handler(f: bool) {
-    if let Some(cb) = fullscreen_handler_slot().lock().as_ref() {
-        cb(f);
-    }
-}
-
-fn invoke_shutdown_handler() {
-    if let Some(cb) = shutdown_handler_slot().lock().as_ref() {
-        cb();
-    }
-}
-
 /// Spawn the [`jfn_mpv::EventLoop`] drain thread plus the ingest
 /// consumer thread that reads its receiver and routes each event through
-/// the same path [`jfn_playback_ingest_mpv_event_owned`] uses. Returns
+/// the same path [`jfn_playback_ingest_mpv_event_owned`] uses.
+///
+/// Returns
 /// `false` if the handle is not yet initialized or the threads are
 /// already running.
+#[must_use]
 pub fn jfn_playback_start_mpv_event_thread() -> bool {
     let mut guard = event_thread_slot().lock();
     if guard.is_some() {
@@ -391,8 +404,10 @@ pub fn jfn_playback_start_mpv_event_thread() -> bool {
     true
 }
 
-/// Stop the drain loop, then join the ingest thread. Idempotent. An error is
-/// the panic of either thread.
+/// Stop the drain loop, then join the ingest thread. Idempotent.
+///
+/// # Errors
+/// Fails with the panic of either thread.
 pub fn jfn_playback_stop_mpv_event_thread() -> std::thread::Result<()> {
     let entry = event_thread_slot().lock().take();
     let Some(mut t) = entry else { return Ok(()) };
@@ -409,8 +424,9 @@ async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
         if let Event::PropertyChange { id, ref value, .. } = event
             && id == crate::ingest::observe_id::FULLSCREEN
             && let PropertyValue::Flag(f) = value
+            && let Some(cb) = fullscreen_handler_slot().lock().as_ref()
         {
-            invoke_fullscreen_handler(*f);
+            cb(*f);
         }
         let Some(lease) = jfn_platform_abi::try_lease() else {
             return;
@@ -420,7 +436,9 @@ async fn ingest_events(mut rx: UnboundedReceiver<Event>) {
                 let (flags, replaced) = dispatch(outs);
                 rebind_window(replaced).await;
                 if flags & INGEST_FLAG_SHUTDOWN != 0 {
-                    invoke_shutdown_handler();
+                    if let Some(cb) = shutdown_handler_slot().lock().as_ref() {
+                        cb();
+                    }
                     return;
                 }
             }

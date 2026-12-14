@@ -43,12 +43,15 @@ unsafe impl Sync for Handle {}
 impl Handle {
     /// Construct a fresh uninitialized handle via `mpv_create`. Apply
     /// options with `set_option*`, then call `initialize()`.
+    ///
+    /// # Errors
+    /// `MPV_ERROR_NOMEM` when `mpv_create` returns no handle.
     pub fn create() -> Result<Self> {
         let raw = unsafe { sys::mpv_create() };
         if raw.is_null() {
             // mpv_create returns NULL only on allocation failure or
             // unrecoverable init error; no error code is available.
-            return Err(Error::new(sys::mpv_error::MPV_ERROR_NOMEM.0));
+            return Err(Error::new(sys::mpv_error::MPV_ERROR_NOMEM));
         }
         Ok(Self {
             raw,
@@ -56,6 +59,8 @@ impl Handle {
         })
     }
 
+    /// # Errors
+    /// The libmpv error `mpv_initialize` reports.
     pub fn initialize(&self) -> Result<()> {
         check(unsafe { sys::mpv_initialize(self.raw) })
     }
@@ -72,7 +77,7 @@ impl Handle {
         }
     }
 
-    pub fn raw(&self) -> *mut sys::mpv_handle {
+    pub const fn raw(&self) -> *mut sys::mpv_handle {
         self.raw
     }
 
@@ -80,39 +85,45 @@ impl Handle {
     // Options (must be called before initialize)
     // -----------------------------------------------------------------
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the option write.
     pub fn set_option<T: Format + Copy>(&self, name: &str, value: T) -> Result<()> {
         let c = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut v = value;
         check(unsafe {
             sys::mpv_set_option(
                 self.raw,
                 c.as_ptr(),
                 T::MPV_FORMAT,
-                &mut v as *mut _ as *mut c_void,
+                (&raw mut v).cast::<c_void>(),
             )
         })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the option write.
     pub fn set_option_flag(&self, name: &str, value: bool) -> Result<()> {
-        let mut v: i32 = if value { 1 } else { 0 };
+        let mut v: i32 = i32::from(value);
         let c = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         check(unsafe {
             sys::mpv_set_option(
                 self.raw,
                 c.as_ptr(),
                 Flag::MPV_FORMAT,
-                &mut v as *mut _ as *mut c_void,
+                (&raw mut v).cast::<c_void>(),
             )
         })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` or `value` contains a NUL byte, or the libmpv error for the option write.
     pub fn set_option_string(&self, name: &str, value: &str) -> Result<()> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let v = CString::new(value)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         check(unsafe { sys::mpv_set_option_string(self.raw, n.as_ptr(), v.as_ptr()) })
     }
 
@@ -120,31 +131,35 @@ impl Handle {
     // Properties (sync)
     // -----------------------------------------------------------------
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property read.
     pub fn get_property<T: Format + Copy + Default>(&self, name: &str) -> Result<T> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut out: T = T::default();
         check(unsafe {
             sys::mpv_get_property(
                 self.raw,
                 n.as_ptr(),
                 T::MPV_FORMAT,
-                &mut out as *mut _ as *mut c_void,
+                (&raw mut out).cast::<c_void>(),
             )
         })?;
         Ok(out)
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property read.
     pub fn get_property_flag(&self, name: &str) -> Result<bool> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut out: i32 = 0;
         check(unsafe {
             sys::mpv_get_property(
                 self.raw,
                 n.as_ptr(),
                 Flag::MPV_FORMAT,
-                &mut out as *mut _ as *mut c_void,
+                (&raw mut out).cast::<c_void>(),
             )
         })?;
         Ok(out != 0)
@@ -153,34 +168,39 @@ impl Handle {
     /// Fetch a property as an owned [`Node`]. libmpv's `mpv_node` payload is
     /// copied into Rust ownership, then `mpv_free_node_contents` is called
     /// before returning.
+    ///
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property read.
     pub fn get_property_node(&self, name: &str) -> Result<Node> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut raw: sys::mpv_node = unsafe { std::mem::zeroed() };
         check(unsafe {
             sys::mpv_get_property(
                 self.raw,
                 n.as_ptr(),
                 sys::mpv_format::MPV_FORMAT_NODE,
-                &mut raw as *mut _ as *mut c_void,
+                (&raw mut raw).cast::<c_void>(),
             )
         })?;
-        let owned = unsafe { Node::from_raw(&raw) };
-        unsafe { sys::mpv_free_node_contents(&mut raw) };
+        let owned = unsafe { Node::from_raw(&raw const raw) };
+        unsafe { sys::mpv_free_node_contents(&raw mut raw) };
         Ok(owned)
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte; `MPV_ERROR_PROPERTY_UNAVAILABLE` when libmpv returns no string.
     pub fn get_property_string(&self, name: &str) -> Result<String> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let p = unsafe { sys::mpv_get_property_string(self.raw, n.as_ptr()) };
         if p.is_null() {
-            return Err(Error::new(sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE.0));
+            return Err(Error::new(sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE));
         }
         let s = unsafe { std::ffi::CStr::from_ptr(p) }
             .to_string_lossy()
             .into_owned();
-        unsafe { sys::mpv_free(p as *mut c_void) };
+        unsafe { sys::mpv_free(p.cast::<c_void>()) };
         Ok(s)
     }
 
@@ -188,6 +208,8 @@ impl Handle {
     // Properties (async)
     // -----------------------------------------------------------------
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for queueing the write.
     pub fn set_property_async<T: Format + Copy>(
         &self,
         reply: u64,
@@ -195,7 +217,7 @@ impl Handle {
         value: T,
     ) -> Result<()> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut v = value;
         check(unsafe {
             sys::mpv_set_property_async(
@@ -203,33 +225,37 @@ impl Handle {
                 reply,
                 n.as_ptr(),
                 T::MPV_FORMAT,
-                &mut v as *mut _ as *mut c_void,
+                (&raw mut v).cast::<c_void>(),
             )
         })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for queueing the write.
     pub fn set_property_flag_async(&self, reply: u64, name: &str, value: bool) -> Result<()> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
-        let mut v: i32 = if value { 1 } else { 0 };
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        let mut v: i32 = i32::from(value);
         check(unsafe {
             sys::mpv_set_property_async(
                 self.raw,
                 reply,
                 n.as_ptr(),
                 Flag::MPV_FORMAT,
-                &mut v as *mut _ as *mut c_void,
+                (&raw mut v).cast::<c_void>(),
             )
         })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` or `value` contains a NUL byte, or the libmpv error for queueing the write.
     pub fn set_property_string_async(&self, reply: u64, name: &str, value: &str) -> Result<()> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         // libmpv's MPV_FORMAT_STRING takes a `const char**` pointing at a
         // C string; copy the value into a CString so it survives the call.
         let v = CString::new(value)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut ptr_value: *const c_char = v.as_ptr();
         check(unsafe {
             sys::mpv_set_property_async(
@@ -237,7 +263,7 @@ impl Handle {
                 reply,
                 n.as_ptr(),
                 sys::mpv_format::MPV_FORMAT_STRING,
-                &mut ptr_value as *mut _ as *mut c_void,
+                (&raw mut ptr_value).cast::<c_void>(),
             )
         })
     }
@@ -246,16 +272,27 @@ impl Handle {
     // Property observation
     // -----------------------------------------------------------------
 
-    pub fn observe_property(&self, reply: u64, name: &str, format: sys::mpv_format) -> Result<()> {
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for registering the observer.
+    pub fn observe_property(
+        &self,
+        reply: u64,
+        name: &str,
+        format: sys::mpv_format::Type,
+    ) -> Result<()> {
         let n = CString::new(name)
-            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER.0))?;
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         check(unsafe { sys::mpv_observe_property(self.raw, reply, n.as_ptr(), format) })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for registering the observer.
     pub fn observe_property_typed<T: Format>(&self, reply: u64, name: &str) -> Result<()> {
         self.observe_property(reply, name, T::MPV_FORMAT)
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for registering the observer.
     pub fn observe_property_node(&self, reply: u64, name: &str) -> Result<()> {
         self.observe_property(reply, name, sys::mpv_format::MPV_FORMAT_NODE)
     }
@@ -264,10 +301,14 @@ impl Handle {
     // Commands
     // -----------------------------------------------------------------
 
+    /// # Errors
+    /// The libmpv error for the command.
     pub fn command(&self, cmd: &Command) -> Result<()> {
         check(unsafe { sys::mpv_command(self.raw, cmd.as_ptr()) })
     }
 
+    /// # Errors
+    /// The libmpv error for queueing the command.
     pub fn command_async(&self, reply: u64, cmd: &Command) -> Result<()> {
         check(unsafe { sys::mpv_command_async(self.raw, reply, cmd.as_ptr()) })
     }
@@ -296,14 +337,14 @@ impl Handle {
     {
         let cb: WakeupCallback = Box::new(cb);
         let boxed: Box<WakeupCallback> = Box::new(cb);
-        let ptr = &*boxed as *const WakeupCallback as *mut c_void;
-        // Store first, then arm libmpv — otherwise a wakeup racing in
-        // between would see a dangling pointer.
+        let ptr = (&raw const *boxed).cast_mut().cast::<c_void>();
         let mut slot = self.wakeup.lock();
-        *slot = Some(boxed);
         unsafe { sys::mpv_set_wakeup_callback(self.raw, Some(wakeup_trampoline), ptr) };
+        *slot = Some(boxed);
     }
 
+    /// # Errors
+    /// The libmpv error for the log-level request.
     pub fn request_log_messages(&self, level: LogLevel) -> Result<()> {
         check(unsafe { sys::mpv_request_log_messages(self.raw, level.as_token().as_ptr()) })
     }

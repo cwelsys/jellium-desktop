@@ -60,21 +60,22 @@ impl Stack {
     pub fn empty(
         metadata: crate::shell::metadata::ApplicationMetadata,
         settings_factory: fn() -> crate::shell::settings::Settings,
-    ) -> Stack {
-        Stack {
+    ) -> Self {
+        Self {
             settings_factory,
             metadata,
             views: Vec::new(),
         }
     }
 
-    pub fn occupied(&self) -> bool {
+    #[must_use]
+    pub const fn occupied(&self) -> bool {
         !self.views.is_empty()
     }
 
     #[cfg(test)]
-    pub(crate) fn testing_settings() -> Stack {
-        Stack {
+    pub(crate) fn testing_settings() -> Self {
+        Self {
             settings_factory: crate::shell::settings::Settings::testing,
             metadata: crate::shell::metadata::ApplicationMetadata::testing(),
             views: vec![View::SettingsOverlay(Box::new(SettingsOverlay::testing(
@@ -104,6 +105,7 @@ impl Stack {
         self.overlay_mut()
     }
 
+    #[must_use]
     pub fn active_settings_tab(&self) -> Option<Tab> {
         self.views.iter().find_map(|view| match view {
             View::SettingsOverlay(overlay) => Some(overlay.active()),
@@ -177,8 +179,7 @@ impl Stack {
             (Screen::Gone, Some(at)) => {
                 self.views.remove(at);
             }
-            (Screen::Gone, None) => {}
-            (_, Some(_)) => {}
+            (Screen::Gone, None) | (_, Some(_)) => {}
             (_, None) => self.views.insert(0, View::Connect(Connect::new())),
         }
     }
@@ -198,15 +199,16 @@ impl Stack {
 
     /// The top view's backdrop; transparent when the stack is empty, so
     /// jellyfin-web shows through everywhere no widget draws.
-    pub fn backdrop(&self, chrome: Color, screen: &Screen) -> Color {
+    pub fn backdrop(&self, screen: &Screen) -> Color {
         match self.top() {
-            Some(View::Connect(connect)) => connect.backdrop(chrome, screen),
+            Some(View::Connect(connect)) => connect.backdrop(screen),
             Some(View::SettingsOverlay(overlay)) => overlay.backdrop(),
             None => Color::TRANSPARENT,
         }
     }
 
     /// Every view's deadline, not just the top one's.
+    #[must_use]
     pub fn deadline(&self, screen: &Screen) -> Deadline {
         self.views
             .iter()
@@ -217,6 +219,7 @@ impl Stack {
     }
 
     /// The stable identity of the currently rendered top modal.
+    #[must_use]
     pub fn identity(&self) -> Option<Identity> {
         match self.top() {
             Some(View::Connect(_)) => Some(Identity::Connect),
@@ -226,6 +229,7 @@ impl Stack {
     }
 
     /// The focus target to use only when the top modal identity changes.
+    #[must_use]
     pub fn initial_focus(&self, screen: &Screen) -> Option<Id> {
         match self.top() {
             Some(View::Connect(connect)) => connect.focus_target(screen),

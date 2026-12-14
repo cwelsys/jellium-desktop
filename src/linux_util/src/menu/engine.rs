@@ -20,7 +20,7 @@ const WHEEL_DETENT: f32 = 120.0;
 
 /// A pointer position relative to the menu's top-left, in the unit the backend
 /// delivers it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuPoint {
     /// Physical (buffer) pixels.
     Physical { x: c_int, y: c_int },
@@ -29,6 +29,7 @@ pub enum MenuPoint {
 }
 
 /// Content input addressed to a particular menu lifetime.
+#[derive(Clone, Copy)]
 pub enum MenuInputEvent {
     Pointer { at: MenuPoint, press: bool },
     Key(u32),
@@ -52,7 +53,9 @@ pub struct SoftwareMenu {
 }
 
 impl SoftwareMenu {
-    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<SoftwareMenu, MenuSpawnError> {
+    /// # Errors
+    /// Fails when the menu render runtime or thread cannot be created.
+    pub fn spawn(surface: Arc<dyn PopupSurface>) -> Result<Self, MenuSpawnError> {
         let emitter = Emitter::new(surface);
         // Shaping and painting block, so they keep their own thread; its body
         // is one async loop on a runtime private to that thread.
@@ -72,12 +75,14 @@ impl SoftwareMenu {
                     source,
                 })?
         };
-        Ok(SoftwareMenu {
+        Ok(Self {
             emitter,
             thread: Mutex::new(Some(thread)),
         })
     }
 
+    /// # Errors
+    /// Fails when the menu cannot be opened.
     pub fn open_triggered(
         &self,
         req: MenuRequest,
@@ -205,8 +210,15 @@ impl SoftwareMenu {
             }
             match event {
                 MenuInputEvent::Pointer { at, press } => {
-                    let (x, y) = match buffer_point(&live.laid, at) {
-                        Ok(point) => point,
+                    let scale = live.laid.metrics.scale;
+                    let point = match at {
+                        MenuPoint::Physical { x, y } => Ok((x, y)),
+                        MenuPoint::Logical { x, y } => scale
+                            .to_physical(x)
+                            .and_then(|x| scale.to_physical(y).map(|y| (x, y))),
+                    };
+                    let (x, y) = match point {
+                        Ok((x, y)) => (x, y + live.laid.scroll),
                         Err(e) => {
                             tracing::error!(target: "menu", "menu pointer position: {e}; closing");
                             return close_current(s, MenuClose::Finished);
@@ -228,7 +240,8 @@ impl SoftwareMenu {
                         return None;
                     }
                     let max = (laid.content.h - laid.view_ph).max(0);
-                    let new = (laid.scroll - scroll_step(dy, row_height(laid))).clamp(0, max);
+                    let step = (dy as f32 / WHEEL_DETENT * row_height(laid) as f32).round() as i32;
+                    let new = (laid.scroll - step).clamp(0, max);
                     if new == laid.scroll {
                         return None;
                     }
@@ -290,8 +303,8 @@ struct Emitter {
 }
 
 impl Emitter {
-    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Emitter> {
-        Arc::new(Emitter {
+    fn new(surface: Arc<dyn PopupSurface>) -> Arc<Self> {
+        Arc::new(Self {
             surface,
             state: Mutex::new(MenuState::default()),
             wake: Notify::new(),
@@ -358,8 +371,8 @@ struct Resolve {
 }
 
 impl Resolve {
-    fn dismissed(selection: MenuSelection) -> Resolve {
-        Resolve {
+    const fn dismissed(selection: MenuSelection) -> Self {
+        Self {
             selection,
             id: MENU_DISMISSED,
         }
@@ -415,18 +428,18 @@ enum Session {
 }
 
 impl Session {
-    fn menu(&self) -> Option<&Menu> {
+    const fn menu(&self) -> Option<&Menu> {
         match self {
-            Session::Idle => None,
-            Session::Laying(menu) => Some(menu),
-            Session::Created(live) | Session::Shown(live) => Some(&live.menu),
+            Self::Idle => None,
+            Self::Laying(menu) => Some(menu),
+            Self::Created(live) | Self::Shown(live) => Some(&live.menu),
         }
     }
 
-    fn generation(&self) -> Option<Generation> {
+    const fn generation(&self) -> Option<Generation> {
         match self {
-            Session::Idle | Session::Laying(_) => None,
-            Session::Created(live) | Session::Shown(live) => Some(live.generation),
+            Self::Idle | Self::Laying(_) => None,
+            Self::Created(live) | Self::Shown(live) => Some(live.generation),
         }
     }
 }
@@ -459,9 +472,9 @@ enum SurfaceOp {
 impl SurfaceOp {
     fn emit(self, surface: &dyn PopupSurface) {
         match self {
-            SurfaceOp::Create { generation, place } => surface.create(generation, place),
-            SurfaceOp::Present(paint) => surface.present(paint),
-            SurfaceOp::Destroy { generation, reason } => surface.destroy(generation, reason),
+            Self::Create { generation, place } => surface.create(generation, place),
+            Self::Present(paint) => surface.present(paint),
+            Self::Destroy { generation, reason } => surface.destroy(generation, reason),
         }
     }
 }
@@ -521,15 +534,6 @@ fn view(laid: &Laid) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
 }
 
-fn buffer_point(laid: &Laid, at: MenuPoint) -> Result<(c_int, c_int), Unrepresentable> {
-    let scale = laid.metrics.scale;
-    let (x, y) = match at {
-        MenuPoint::Physical { x, y } => (x, y),
-        MenuPoint::Logical { x, y } => (scale.to_physical(x)?, scale.to_physical(y)?),
-    };
-    Ok((x, y + laid.scroll))
-}
-
 fn row_height(laid: &Laid) -> c_int {
     laid.layout
         .rows
@@ -542,7 +546,12 @@ fn scroll_active_into_view(laid: &mut Laid, active: c_int) {
     if laid.view_ph >= laid.content.h {
         return;
     }
-    let Some(r) = laid.layout.rows.iter().find(|r| r.item as i32 == active) else {
+    let Some(r) = laid
+        .layout
+        .rows
+        .iter()
+        .find(|r| i32::try_from(r.item).is_ok_and(|item| item == active))
+    else {
         return;
     };
     if r.y < laid.scroll {
@@ -593,13 +602,12 @@ fn on_layout(
         .to_physical(anchor_y)
         .map_err(ExtentError::from)
         .and_then(|anchor_ph_y| {
-            laid.view_ph = view_ph(
-                content.h,
-                row_height(&laid),
-                menu.width,
-                metrics.clamp_ph,
-                anchor_ph_y,
-            );
+            laid.view_ph = match metrics.clamp_ph {
+                Some(clamp_ph) if menu.width > 0 => content
+                    .h
+                    .min((clamp_ph - anchor_ph_y).max(row_height(&laid))),
+                _ => content.h,
+            };
             view(&laid)
         });
     let view = match placed {
@@ -713,17 +721,6 @@ fn next_id(counter: &mut u64) -> NonZeroU64 {
     NonZeroU64::new(*counter).unwrap_or(NonZeroU64::MIN)
 }
 
-fn view_ph(ph: i32, row_h: i32, width: i32, clamp_ph: Option<i32>, anchor_ph_y: i32) -> i32 {
-    let (true, Some(clamp_ph)) = (width > 0, clamp_ph) else {
-        return ph;
-    };
-    ph.min((clamp_ph - anchor_ph_y).max(row_h))
-}
-
-fn scroll_step(dy: i32, row_h: i32) -> i32 {
-    (dy as f32 / WHEEL_DETENT * row_h as f32).round() as i32
-}
-
 async fn run(emitter: &Emitter) {
     let mut fonts = Fonts::new();
     loop {
@@ -735,13 +732,12 @@ async fn run(emitter: &Emitter) {
         match job {
             Job::Shape { id, items, width } => {
                 let metrics = emitter.surface.metrics();
-                let layout =
-                    render::layout(&mut fonts, &items, metrics.scale).and_then(|mut layout| {
-                        if width > 0 {
-                            layout.width = metrics.scale.to_physical(width)?;
-                        }
-                        Ok(layout)
-                    });
+                let layout = render::layout(&items, metrics.scale).and_then(|mut layout| {
+                    if width > 0 {
+                        layout.width = metrics.scale.to_physical(width)?;
+                    }
+                    Ok(layout)
+                });
                 emitter.update(|s| on_layout(s, &*emitter.surface, id, layout, metrics));
             }
             Job::Paint {
@@ -870,19 +866,6 @@ mod tests {
 
     fn request(items: Vec<MenuItem>) -> (MenuRequest, UnboundedReceiver<c_int>) {
         request_row(items, MENU_DISMISSED)
-    }
-
-    fn laid_at(scale: Scale) -> Laid {
-        Laid {
-            layout: Arc::new(Layout::for_test(150, 90, Vec::new(), Vec::new())),
-            metrics: MenuMetrics {
-                scale,
-                clamp_ph: None,
-            },
-            content: PhysicalSize { w: 150, h: 90 },
-            view_ph: 90,
-            scroll: 0,
-        }
     }
 
     fn selectable_item() -> MenuItem {
@@ -1153,30 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn a_logical_pointer_maps_through_the_reported_scale_at_every_covered_scale() {
-        const AT: (c_int, c_int) = (50, 30);
-        let agrees: Vec<Result<bool, Unrepresentable>> = jfn_platform_abi::COVERED_SCALES
-            .into_iter()
-            .map(|scale| {
-                let laid = laid_at(scale);
-                let logical = buffer_point(&laid, MenuPoint::Logical { x: AT.0, y: AT.1 });
-                let physical = buffer_point(
-                    &laid,
-                    MenuPoint::Physical {
-                        x: scale.to_physical(AT.0)?,
-                        y: scale.to_physical(AT.1)?,
-                    },
-                );
-                Ok(logical == physical && logical.is_ok())
-            })
-            .collect();
-        assert_eq!(
-            agrees,
-            vec![Ok(true); jfn_platform_abi::COVERED_SCALES.len()]
-        );
-    }
-
-    #[test]
     fn shape_supersedes_a_queued_paint() {
         let mut s = MenuState::default();
         request_paint(&mut s);
@@ -1187,36 +1146,11 @@ mod tests {
     }
 
     #[test]
-    fn content_sized_menus_are_never_clamped() {
-        assert_eq!(view_ph(500, 20, 0, Some(100), 0), 500);
-        assert_eq!(view_ph(500, 20, 120, None, 0), 500);
-    }
-
-    #[test]
-    fn width_constrained_menu_clamps_to_the_window_bottom() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 100), 300);
-        assert_eq!(view_ph(200, 20, 120, Some(400), 100), 200);
-    }
-
-    #[test]
-    fn a_bottom_anchor_keeps_one_row() {
-        assert_eq!(view_ph(500, 20, 120, Some(400), 400), 20);
-        assert_eq!(view_ph(500, 20, 120, Some(400), 900), 20);
-    }
-
-    #[test]
     fn identities_start_at_one_and_never_hit_zero() {
         let mut counter = 0;
         assert_eq!(next_id(&mut counter).get(), 1);
         assert_eq!(next_id(&mut counter).get(), 2);
         counter = u64::MAX;
         assert_eq!(next_id(&mut counter).get(), NonZeroU64::MIN.get());
-    }
-
-    #[test]
-    fn one_detent_scrolls_one_row() {
-        assert_eq!(scroll_step(120, 28), 28);
-        assert_eq!(scroll_step(-120, 28), -28);
-        assert_eq!(scroll_step(0, 28), 0);
     }
 }

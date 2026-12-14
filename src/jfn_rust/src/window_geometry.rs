@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 use jfn_platform_abi::{
-    BootGeometry, LogicalSize, PhysicalSize, PlacedGeometry, Platform, Scale, Unrepresentable,
-    WindowGeometry, WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
+    BootGeometry, LogicalSize, PlacedGeometry, Platform, Scale, Unrepresentable, WindowGeometry,
+    WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
 };
 
 use jfn_config::JfnWindowGeometry;
@@ -37,7 +37,7 @@ impl WindowGeometryController {
 
     /// Resolve saved config into typed boot geometry, sourcing the display
     /// scale + clamp from the platform.
-    pub fn boot(&self) -> Result<BootGeometry, BootGeometryError> {
+    pub fn boot() -> Result<BootGeometry, BootGeometryError> {
         let g = jfn_config::window_geometry();
         let scale = plat().display_scale(g.placement.as_ref().map(WindowPlacement::position));
         resolve_boot(g, scale, |w| plat().clamp_window_geometry(w))
@@ -100,13 +100,6 @@ pub enum BootGeometryError {
     },
 }
 
-/// The logical and physical sizes the saved geometry was written at.
-///
-/// `None` unless it records both, each with two positive axes.
-pub fn saved_sizes(g: &JfnWindowGeometry) -> Option<(LogicalSize, PhysicalSize)> {
-    Some((g.logical?, g.physical?))
-}
-
 pub fn controller() -> &'static WindowGeometryController {
     static CONTROLLER: OnceLock<WindowGeometryController> = OnceLock::new();
     CONTROLLER.get_or_init(WindowGeometryController::new)
@@ -145,7 +138,7 @@ mod tests {
     use super::*;
     use jfn_platform_abi::geometry::{Bounds, clamp_to_screen};
     use jfn_platform_abi::{
-        MpvScreen, ScreenName, TargetScreen, WindowExtent, WindowPos, WindowState,
+        MpvScreen, PhysicalSize, ScreenName, TargetScreen, WindowExtent, WindowPos, WindowState,
     };
 
     struct FakeWindowSource {
@@ -187,15 +180,12 @@ mod tests {
         }
     }
 
-    fn at(x: i32, y: i32) -> Option<WindowPlacement> {
-        Some(WindowPlacement::new(None, WindowPos { x, y }))
+    fn at(x: i32, y: i32) -> WindowPlacement {
+        WindowPlacement::new(None, WindowPos { x, y })
     }
 
-    fn on(screen: &str, x: i32, y: i32) -> Option<WindowPlacement> {
-        Some(WindowPlacement::new(
-            ScreenName::new(screen.to_owned()),
-            WindowPos { x, y },
-        ))
+    fn on(screen: &str, x: i32, y: i32) -> WindowPlacement {
+        WindowPlacement::new(ScreenName::new(screen.to_owned()), WindowPos { x, y })
     }
 
     const LOGICAL_720: LogicalSize = LogicalSize { w: 1280, h: 720 };
@@ -220,54 +210,54 @@ mod tests {
     #[test]
     fn mpv_shaped_with_position() {
         let ws = FakeWindowSource {
-            placement: at(100, 50),
+            placement: Some(at(100, 50)),
             ..fake(Some(PHYSICAL_720), Scale::ONE)
         };
         let g = geometry_to_persist(&ws, JfnWindowGeometry::default(), false)
             .unwrap()
             .unwrap();
-        assert_eq!(g.placement, at(100, 50));
+        assert_eq!(g.placement, Some(at(100, 50)));
         assert_eq!(g.logical, Some(LOGICAL_720));
     }
 
     #[test]
     fn a_negative_position_persists() {
         let ws = FakeWindowSource {
-            placement: at(-1920, -40),
+            placement: Some(at(-1920, -40)),
             ..fake(Some(PHYSICAL_720), Scale::ONE)
         };
         let g = geometry_to_persist(&ws, JfnWindowGeometry::default(), false)
             .unwrap()
             .unwrap();
-        assert_eq!(g.placement, at(-1920, -40));
+        assert_eq!(g.placement, Some(at(-1920, -40)));
     }
 
     #[test]
     fn the_screen_persists_with_its_position() {
         let ws = FakeWindowSource {
-            placement: on(r"\\.\DISPLAY2", 100, 50),
+            placement: Some(on(r"\\.\DISPLAY2", 100, 50)),
             ..fake(Some(PHYSICAL_720), Scale::ONE)
         };
         let g = geometry_to_persist(&ws, JfnWindowGeometry::default(), false)
             .unwrap()
             .unwrap();
-        assert_eq!(g.placement, on(r"\\.\DISPLAY2", 100, 50));
+        assert_eq!(g.placement, Some(on(r"\\.\DISPLAY2", 100, 50)));
     }
 
     #[test]
     fn maximized_keeps_the_saved_screen() {
         let saved = JfnWindowGeometry {
             physical: Some(PHYSICAL_720),
-            placement: on(r"\\.\DISPLAY2", 100, 50),
+            placement: Some(on(r"\\.\DISPLAY2", 100, 50)),
             ..Default::default()
         };
         let ws = FakeWindowSource {
             maximized: true,
-            placement: on(r"\\.\DISPLAY1", 0, 0),
+            placement: Some(on(r"\\.\DISPLAY1", 0, 0)),
             ..fake(Some(PhysicalSize { w: 3840, h: 2160 }), Scale::ONE)
         };
         let g = geometry_to_persist(&ws, saved, false).unwrap().unwrap();
-        assert_eq!(g.placement, on(r"\\.\DISPLAY2", 100, 50));
+        assert_eq!(g.placement, Some(on(r"\\.\DISPLAY2", 100, 50)));
     }
 
     #[test]
@@ -326,37 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_sizes_declines_a_geometry_missing_either_pair() {
-        assert_eq!(saved_sizes(&JfnWindowGeometry::default()), None);
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                physical: Some(PHYSICAL_900),
-                ..Default::default()
-            }),
-            None
-        );
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                logical: Some(LOGICAL_720),
-                ..Default::default()
-            }),
-            None
-        );
-        assert_eq!(
-            saved_sizes(&JfnWindowGeometry {
-                logical: Some(LOGICAL_720),
-                physical: Some(PHYSICAL_900),
-                ..Default::default()
-            }),
-            Some((LOGICAL_720, PHYSICAL_900))
-        );
-    }
-
-    fn identity_clamp(w: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
-        Ok(w.on_primary())
-    }
-
-    #[test]
     fn boot_restores_cross_scale() {
         let saved = JfnWindowGeometry {
             logical: Some(LOGICAL_720),
@@ -364,7 +323,7 @@ mod tests {
         };
         assert_eq!(
             Scale::from_f64(1.25).map(|scale| {
-                resolve_boot(saved, scale, identity_clamp)
+                resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.position()))
             }),
             Some(Ok((LOGICAL_720, PHYSICAL_900, None)))
@@ -380,7 +339,7 @@ mod tests {
         };
         assert_eq!(
             Scale::from_f64(1.25).map(|scale| {
-                resolve_boot(saved, scale, identity_clamp)
+                resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
             }),
             Some(Ok((LOGICAL_720, PHYSICAL_900)))
@@ -395,7 +354,7 @@ mod tests {
         };
         assert_eq!(
             Scale::from_f64(1.25).map(|scale| {
-                resolve_boot(saved, scale, identity_clamp)
+                resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.scale() == scale))
             }),
             Some(Ok((LOGICAL_720, PHYSICAL_900, true)))
@@ -406,7 +365,7 @@ mod tests {
     fn no_saved_size_boots_the_default_at_the_current_scale() {
         assert_eq!(
             Scale::from_f64(2.0).map(|scale| {
-                resolve_boot(JfnWindowGeometry::default(), scale, identity_clamp)
+                resolve_boot(JfnWindowGeometry::default(), scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
             }),
             Some(Ok((DEFAULT_LOGICAL, PhysicalSize { w: 3200, h: 1800 })))
@@ -417,7 +376,7 @@ mod tests {
     fn a_negative_saved_position_reaches_the_clamp_and_the_boot_geometry() {
         let saved = JfnWindowGeometry {
             logical: Some(LOGICAL_720),
-            placement: at(-1920, -40),
+            placement: Some(at(-1920, -40)),
             ..Default::default()
         };
         let seen = std::cell::Cell::new(None);
@@ -436,10 +395,10 @@ mod tests {
     fn the_saved_screen_reaches_the_clamp_and_its_answer_reaches_mpv() {
         let saved = JfnWindowGeometry {
             logical: Some(LOGICAL_720),
-            placement: on(r"\\.\DISPLAY2", 100, 50),
+            placement: Some(on(r"\\.\DISPLAY2", 100, 50)),
             ..Default::default()
         };
-        let clamp = |w: &WindowGeometry| clamp_to_screen(w, second_screen, || Ok(None));
+        let clamp = |w: &WindowGeometry| clamp_to_screen(w, |n| Ok(second_screen(n)), || Ok(None));
         assert_eq!(
             resolve_boot(saved, Scale::ONE, clamp)
                 .map(|boot| (boot.position(), boot.mpv_screen().cloned())),
@@ -447,11 +406,11 @@ mod tests {
         );
     }
 
-    fn second_screen(name: &ScreenName) -> Result<Option<TargetScreen>, ClampError> {
-        Ok((name.as_str() == r"\\.\DISPLAY2").then_some(TargetScreen {
+    fn second_screen(name: &ScreenName) -> Option<TargetScreen> {
+        (name.as_str() == r"\\.\DISPLAY2").then_some(TargetScreen {
             mpv: MpvScreen::Index(1),
             bounds: Bounds { w: 2560, h: 1440 },
-        }))
+        })
     }
 
     fn failing_clamp(_: &WindowGeometry) -> Result<PlacedGeometry, ClampError> {
@@ -462,7 +421,7 @@ mod tests {
     fn an_unclamped_boot_names_no_mpv_screen() {
         let saved = JfnWindowGeometry {
             logical: Some(LOGICAL_720),
-            placement: on(r"\\.\DISPLAY2", 100, 50),
+            placement: Some(on(r"\\.\DISPLAY2", 100, 50)),
             ..Default::default()
         };
         let unclamped = match resolve_boot(saved, Scale::ONE, failing_clamp) {
@@ -494,7 +453,7 @@ mod tests {
 
         // Next boot off that saved state comes up maximized at the prior size.
         assert_eq!(
-            resolve_boot(saved, Scale::ONE, identity_clamp)
+            resolve_boot(saved, Scale::ONE, |w| Ok(w.on_primary()))
                 .map(|boot| (boot.maximized(), boot.logical())),
             Ok((true, LOGICAL_720))
         );

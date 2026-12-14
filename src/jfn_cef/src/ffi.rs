@@ -1,6 +1,9 @@
 //! CEF process bootstrap.
 
-use cef::*;
+use crate::cef_object::CefObject;
+#[cfg(not(windows))]
+use cef::MainArgs;
+use cef::{CefString, Settings, api_hash, args, execute_process, initialize, shutdown, sys};
 #[cfg(not(windows))]
 use std::ffi::CString;
 #[cfg(not(windows))]
@@ -33,10 +36,13 @@ use crate::state;
 /// Subprocess dispatch + browser-process App construction.
 /// Returns -1 in the browser process (continue startup); returns the
 /// subprocess exit code otherwise.
-pub(crate) fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
+pub fn jfn_cef_start(_runtime: &crate::LoadedCef) -> c_int {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
-    let mut app = JfnAppBuilder::new(JfnApp::new());
+    let mut app = cef::App::new(JfnAppBuilder {
+        inner: JfnApp::new(),
+        cef: CefObject::default(),
+    });
     execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
@@ -103,12 +109,12 @@ fn platform_switches(
                 ));
             }
         }
-    };
+    }
     c.pending_switches
 }
 
-/// Builds CefSettings and calls `CefInitialize` once for the browser owner.
-pub(crate) fn jfn_cef_initialize(
+/// Builds `CefSettings` and calls `CefInitialize` once for the browser owner.
+pub fn jfn_cef_initialize(
     _runtime: &crate::LoadedCef,
     platform: &dyn jfn_platform_abi::Platform,
     gpu: &jfn_gpu_paint::Surfaces,
@@ -162,7 +168,10 @@ pub(crate) fn jfn_cef_initialize(
     // afterward so Chromium's installs are confined to the init window.
     let _sig_guard = jfn_platform_abi::SignalGuard::new();
 
-    let mut app = JfnAppBuilder::new(JfnApp::new());
+    let mut app = cef::App::new(JfnAppBuilder {
+        inner: JfnApp::new(),
+        cef: CefObject::default(),
+    });
     let full_argv = platform.display().cef_full_browser_argv();
     let main_args = if full_argv {
         args::Args::new().as_main_args().clone()
@@ -224,13 +233,14 @@ fn browser_main_args() -> MainArgs {
             .next()
             .unwrap_or_else(|| "jellium-desktop".to_string());
         let cstr = CString::new(program).unwrap_or_default();
-        let cstr_ptr = cstr.as_ptr() as *mut c_char;
+        let cstr_ptr = cstr.as_ptr().cast_mut();
         // Keep the backing buffer alive for the process lifetime.
         Box::leak(Box::new(cstr));
         let argv_vec: Vec<*mut c_char> = vec![cstr_ptr];
         let leaked: &'static mut Vec<*mut c_char> = Box::leak(Box::new(argv_vec));
         CleanArgv {
-            argc: leaked.len() as c_int,
+            // `argv_vec` holds exactly the program name.
+            argc: 1,
             argv: leaked.as_mut_ptr(),
         }
     });
@@ -240,7 +250,7 @@ fn browser_main_args() -> MainArgs {
     }
 }
 
-pub(crate) fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
+pub fn jfn_cef_shutdown(runtime: &crate::InitializedCef) {
     // Gate further external-pump dispatches before tearing down CEF state.
     if let Some(host) = runtime.platform().cef_host() {
         host.pump_shutdown();

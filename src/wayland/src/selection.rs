@@ -16,9 +16,7 @@ use tokio::sync::Notify;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
-use smithay_client_toolkit::data_device_manager::data_offer::{
-    DataOfferHandler, DragOffer, SelectionOffer,
-};
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
 use smithay_client_toolkit::data_device_manager::data_source::{
     CopyPasteSource, DataSourceHandler,
 };
@@ -59,7 +57,7 @@ const DATA_CONTROL_GLOBALS: [&str; 2] = [
 ];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Clipboard,
     Primary,
 }
@@ -71,7 +69,7 @@ enum Job {
 
 /// The seat's `wl_data_device` and, where the compositor advertises the
 /// manager, its `zwp_primary_selection_device_v1`.
-pub(crate) struct Selections {
+pub struct Selections {
     jobs: Mutex<VecDeque<Job>>,
     /// Holds one permit while jobs wait, so a wake sent before the input
     /// thread's loop is listening is not lost.
@@ -84,8 +82,8 @@ pub(crate) struct Selections {
 }
 
 impl Selections {
-    pub(crate) fn new() -> Selections {
-        Selections {
+    pub(crate) fn new() -> Self {
+        Self {
             jobs: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             primary_available: AtomicBool::new(false),
@@ -168,7 +166,7 @@ impl Selections {
 
 /// The input thread's half: the devices, the sources this client owns, and the
 /// reads still draining their pipes.
-pub(crate) struct SelectionState {
+pub struct SelectionState {
     manager: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
     primary_manager: Option<PrimarySelectionManagerState>,
@@ -199,7 +197,8 @@ struct Write_ {
 }
 
 /// The pipe the input thread's loop found ready, by its token.
-pub(crate) enum PipeReady {
+#[derive(Clone, Copy)]
+pub enum PipeReady {
     Read(u64),
     Write(u64),
 }
@@ -212,7 +211,7 @@ impl SelectionState {
         globals: &GlobalList,
         qh: &QueueHandle<State>,
         seat: &WlSeat,
-    ) -> SelectionState {
+    ) -> Self {
         selections.note_globals(globals);
         let manager = DataDeviceManagerState::bind(globals, qh)
             .inspect_err(
@@ -229,7 +228,7 @@ impl SelectionState {
         let primary_device = primary_manager
             .as_ref()
             .map(|manager| manager.get_selection_device(qh, seat));
-        SelectionState {
+        Self {
             manager,
             device,
             primary_manager,
@@ -286,7 +285,7 @@ impl State {
     }
 
     /// Serves every job the other threads queued. Runs on the input thread.
-    pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<State>) {
+    pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<Self>) {
         for job in self.rt.selections().take_jobs() {
             match job {
                 Job::Read { kind, on_done } => self.start_read(kind, on_done),
@@ -295,7 +294,7 @@ impl State {
         }
     }
 
-    fn take_selection(&mut self, qh: &QueueHandle<State>, kind: Kind, text: &str) {
+    fn take_selection(&mut self, qh: &QueueHandle<Self>, kind: Kind, text: &str) {
         let serial = self.rt.seat().last_input_serial();
         match kind {
             Kind::Clipboard => {
@@ -307,7 +306,7 @@ impl State {
                 };
                 let source = manager.create_copy_paste_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.clipboard_text = text.to_owned();
+                text.clone_into(&mut self.selection.clipboard_text);
                 self.selection.clipboard_source = Some(source);
             }
             Kind::Primary => {
@@ -319,7 +318,7 @@ impl State {
                 };
                 let source = manager.create_selection_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.primary_text = text.to_owned();
+                text.clone_into(&mut self.selection.primary_text);
                 self.selection.primary_source = Some(source);
             }
         }
@@ -332,7 +331,10 @@ impl State {
                 .device
                 .as_ref()
                 .and_then(|device| device.data().selection_offer())
-                .and_then(|offer| receive_clipboard(&offer)),
+                .and_then(|offer| {
+                    let mime = offer.with_mime_types(preferred_mime)?;
+                    offer.receive(mime).ok().map(OwnedFd::from)
+                }),
             Kind::Primary => self
                 .selection
                 .primary_device
@@ -403,7 +405,7 @@ impl State {
                 Ok(0) => break true,
                 Ok(n) => read.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     tracing::warn!(target: "Main", "selection: read: {e}");
                     break true;
@@ -466,7 +468,7 @@ impl State {
                 Ok(0) => break true,
                 Ok(n) => write.written += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     tracing::warn!(target: "Main", "selection: write: {e}");
                     break true;
@@ -498,11 +500,6 @@ fn resolve(mut read: Read_) {
         Ok("") | Err(_) => on_done(None),
         Ok(text) => on_done(Some(text)),
     }
-}
-
-fn receive_clipboard(offer: &SelectionOffer) -> Option<OwnedFd> {
-    let mime = offer.with_mime_types(preferred_mime)?;
-    offer.receive(mime).ok().map(OwnedFd::from)
 }
 
 /// The first offered mime type this client understands, in preference order.
@@ -639,7 +636,7 @@ impl PrimarySelectionSourceHandler for State {
 
 /// The primary selection the platform hands out, `Some` only where the
 /// manager is advertised.
-pub(crate) struct WlPrimary {
+pub struct WlPrimary {
     pub(crate) rt: &'static crate::runtime::WlRuntime,
 }
 

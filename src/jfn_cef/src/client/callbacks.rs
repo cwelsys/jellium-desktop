@@ -1,8 +1,5 @@
-use cef::rc::Rc;
-use cef::{
-    EventFlags, ImplRunContextMenuCallback, ImplTask, MenuId, RunContextMenuCallback, Task,
-    WrapTask, wrap_task,
-};
+use crate::cef_object::CefObject;
+use cef::{EventFlags, ImplRunContextMenuCallback, RunContextMenuCallback};
 use std::os::raw::{c_int, c_void};
 use std::sync::Arc;
 
@@ -18,7 +15,12 @@ impl Inner {
         MenuSelection::new(move |id| {
             let authority = Arc::clone(&inner.session);
             if let Some(Err(e)) = authority.dispatch(|| {
-                crate::ui_task::post_ui(&mut DispatchMenuResultTask::new(inner, session, id))
+                crate::ui_task::post_ui(&mut cef::Task::new(DispatchMenuResultTask {
+                    inner,
+                    session,
+                    id,
+                    cef: CefObject::default(),
+                }))
             }) {
                 jfn_logging::log(
                     jfn_logging::Category::Cef,
@@ -39,7 +41,7 @@ impl Inner {
         }
         let pending = self.take_pending_menu_callback();
         // Ids below USER_FIRST are CEF built-in commands; only cont() executes them.
-        if id >= 0 && id < MenuId::USER_FIRST.get_raw() as c_int {
+        if (0..cef::sys::cef_menu_id_t::MENU_ID_USER_FIRST as c_int).contains(&id) {
             if let Some(cb) = pending {
                 cb.cont(id, EventFlags::default());
             }
@@ -53,7 +55,13 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         self.session
-            .dispatch(|| crate::ui_task::post_ui(&mut DispatchMenuCommandTask::new(inner, id)))
+            .dispatch(|| {
+                crate::ui_task::post_ui(&mut cef::Task::new(DispatchMenuCommandTask {
+                    inner,
+                    id,
+                    cef: CefObject::default(),
+                }))
+            })
             .unwrap_or(Ok(()))
     }
 
@@ -75,7 +83,7 @@ impl Inner {
 
     pub(crate) fn invoke_message_handler(&self, message: BrowserMessage) -> bool {
         let g = self.message_handler.lock();
-        g.as_ref().map(|f| f(message)).unwrap_or(false)
+        g.as_ref().is_some_and(|f| f(message))
     }
 
     pub(crate) fn has_context_menu_builder(&self) -> bool {
@@ -91,39 +99,77 @@ impl Inner {
 
     fn invoke_context_menu_dispatcher(&self, command_id: c_int) -> bool {
         let g = self.context_menu_dispatcher.lock();
-        g.as_ref().map(|f| f(command_id)).unwrap_or(false)
+        g.as_ref().is_some_and(|f| f(command_id))
     }
 }
 
-wrap_task! {
-    struct DispatchMenuResultTask {
-        inner: Arc<Inner>,
-        session: Session,
-        id: c_int,
-    }
-    impl Task {
-        fn execute(&self) {
-            if let Some(Err(e)) =
-                self.inner.session.dispatch(|| self.inner.dispatch_menu_result(self.session, self.id))
-            {
-                jfn_logging::log(
-                    jfn_logging::Category::Cef,
-                    jfn_logging::Level::Error,
-                    &format!("context menu command {}: {e}", self.id),
-                );
-            }
-        }
+#[derive(Clone)]
+struct DispatchMenuResultTask {
+    inner: Arc<Inner>,
+    session: Session,
+    id: c_int,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for DispatchMenuResultTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
     }
 }
 
-wrap_task! {
-    struct DispatchMenuCommandTask {
-        inner: Arc<Inner>,
-        id: c_int,
+impl cef::rc::Rc for DispatchMenuResultTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
     }
-    impl Task {
-        fn execute(&self) {
-            self.inner.session.dispatch(|| self.inner.dispatch_menu_command(self.id));
+}
+
+impl cef::ImplTask for DispatchMenuResultTask {
+    fn execute(&self) {
+        if let Some(Err(e)) = self
+            .inner
+            .session
+            .dispatch(|| self.inner.dispatch_menu_result(self.session, self.id))
+        {
+            jfn_logging::log(
+                jfn_logging::Category::Cef,
+                jfn_logging::Level::Error,
+                &format!("context menu command {}: {e}", self.id),
+            );
         }
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
+    }
+}
+
+#[derive(Clone)]
+struct DispatchMenuCommandTask {
+    inner: Arc<Inner>,
+    id: c_int,
+    cef: CefObject<cef::sys::_cef_task_t, Self>,
+}
+
+impl cef::WrapTask for DispatchMenuCommandTask {
+    fn wrap_rc(&mut self, object: *mut cef::rc::RcImpl<cef::sys::_cef_task_t, Self>) {
+        self.cef = object.into();
+    }
+}
+
+impl cef::rc::Rc for DispatchMenuCommandTask {
+    fn as_base(&self) -> &cef::sys::cef_base_ref_counted_t {
+        self.cef.as_base()
+    }
+}
+
+impl cef::ImplTask for DispatchMenuCommandTask {
+    fn execute(&self) {
+        self.inner
+            .session
+            .dispatch(|| self.inner.dispatch_menu_command(self.id));
+    }
+
+    fn get_raw(&self) -> *mut cef::sys::_cef_task_t {
+        self.cef.raw()
     }
 }

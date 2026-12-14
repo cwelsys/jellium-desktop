@@ -55,6 +55,7 @@ pub struct SettingsOverlay {
 }
 
 impl SettingsOverlay {
+    #[must_use]
     pub fn new(active: Tab, metadata: crate::shell::metadata::ApplicationMetadata) -> Self {
         Self::with_settings(active, metadata, Settings::new())
     }
@@ -76,29 +77,24 @@ impl SettingsOverlay {
 
     #[cfg(test)]
     pub(crate) fn testing(active: Tab) -> Self {
-        Self::testing_with_metadata(
+        Self::with_settings(
             active,
             crate::shell::metadata::ApplicationMetadata::testing(),
+            Settings::testing(),
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn testing_with_metadata(
-        active: Tab,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-    ) -> Self {
-        Self::with_settings(active, metadata, Settings::testing())
-    }
-
-    pub fn active(&self) -> Tab {
+    #[must_use]
+    pub const fn active(&self) -> Tab {
         self.active
     }
 
-    pub fn settings(&self) -> &Settings {
+    #[must_use]
+    pub const fn settings(&self) -> &Settings {
         &self.settings
     }
 
-    pub fn settings_mut(&mut self) -> &mut Settings {
+    pub const fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }
 
@@ -114,6 +110,7 @@ impl SettingsOverlay {
         }
     }
 
+    #[must_use]
     pub fn restoration(&self) -> Restoration {
         Restoration {
             focus: self.settings_focus.clone(),
@@ -153,6 +150,7 @@ impl SettingsOverlay {
         }
     }
 
+    #[must_use]
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         let centered = responsive(move |size| {
             container(
@@ -213,14 +211,15 @@ impl SettingsOverlay {
         column![header, content].spacing(18).boxed()
     }
 
-    pub fn backdrop(&self) -> Color {
+    pub const fn backdrop(&self) -> Color {
         Color {
             a: 0.5,
             ..Color::BLACK
         }
     }
 
-    pub fn focus_target(&self) -> Option<Id> {
+    #[must_use]
+    pub const fn focus_target(&self) -> Option<Id> {
         match self.active {
             Tab::Settings => Some(SETTINGS_TAB_CONTROL),
             Tab::About => Some(ABOUT_TAB_CONTROL),
@@ -237,7 +236,7 @@ fn card<'a, W>(body: W, width: f32) -> Container<'a, W, Theme> {
         .class(theme::ContainerClass::Card)
 }
 
-fn tab_class(selected: bool) -> theme::ButtonClass {
+const fn tab_class(selected: bool) -> theme::ButtonClass {
     if selected {
         theme::ButtonClass::TabSelected
     } else {

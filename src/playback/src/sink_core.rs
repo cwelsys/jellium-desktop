@@ -1,5 +1,7 @@
 //! Shared scaffolding for OS "now playing" media sinks (macOS
-//! MPNowPlayingInfoCenter, Windows SMTC). Both platforms drove an
+//! `MPNowPlayingInfoCenter`, Windows SMTC).
+//!
+//! Both platforms drove an
 //! identical queue + consumer-thread harness and the same
 //! kind→phase / command-dispatch logic; that lives here once. Each
 //! platform supplies only a [`QueuedSink`] whose `deliver` drives its
@@ -31,7 +33,7 @@ pub fn execute(cmd: MediaCommand) {
         MediaCommand::PlayPause => jfn_mpv::api::jfn_mpv_toggle_pause(),
         MediaCommand::Stop => jfn_mpv::api::jfn_mpv_stop(),
         MediaCommand::Next => {
-            crate::exec_js::call("if(window._nativeHostInput) window._nativeHostInput(['next']);")
+            crate::exec_js::call("if(window._nativeHostInput) window._nativeHostInput(['next']);");
         }
         MediaCommand::Previous => crate::exec_js::call(
             "if(window._nativeHostInput) window._nativeHostInput(['previous']);",
@@ -106,13 +108,11 @@ mod harness {
     }
 
     /// Map a playback event kind to the coarse transport phase.
-    pub fn map_kind_to_phase(kind: PlaybackEventKind) -> Phase {
+    #[must_use]
+    pub const fn map_kind_to_phase(kind: PlaybackEventKind) -> Phase {
         match kind {
             PlaybackEventKind::Started => Phase::Playing,
             PlaybackEventKind::Paused | PlaybackEventKind::TrackLoaded => Phase::Paused,
-            PlaybackEventKind::Finished
-            | PlaybackEventKind::Canceled
-            | PlaybackEventKind::Error => Phase::Stopped,
             _ => Phase::Stopped,
         }
     }
@@ -143,7 +143,9 @@ mod harness {
     /// threads' native transport teardown/init overlap.
     static CONSUMER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-    /// Start the process-wide media sink. `build` constructs the platform
+    /// Start the process-wide media sink.
+    ///
+    /// `build` constructs the platform
     /// [`QueuedSink`] on the consumer thread (so native transport handles are
     /// created there). The sink's events come from its own coordinator
     /// subscription, taken here so nothing dispatched after this call is
@@ -177,10 +179,13 @@ mod harness {
     }
 
     /// Signal the consumer to stop and block until its thread has actually
-    /// drained, torn down and exited. No-op if not running. An error is that
-    /// thread's panic.
+    /// drained, torn down and exited. No-op if not running.
+    ///
+    /// # Errors
+    /// Fails with the consumer thread's panic.
     pub fn stop() -> std::thread::Result<()> {
-        if let Some(stop_tx) = STOP_TX.lock().take() {
+        let stop_tx = STOP_TX.lock().take();
+        if let Some(stop_tx) = stop_tx {
             let _ = stop_tx.send(());
         }
         let handle = CONSUMER_HANDLE.lock().take();
@@ -223,12 +228,9 @@ mod harness {
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                ev = events.recv() => match ev {
-                    Some(ev) => sink.deliver(&ev),
-                    None => {
-                        let _ = (&mut stop).await;
-                        return;
-                    }
+                ev = events.recv() => if let Some(ev) = ev { sink.deliver(&ev) } else {
+                    let _ = (&mut stop).await;
+                    return;
                 },
             }
         }

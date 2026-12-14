@@ -13,12 +13,14 @@ pub struct Error {
 }
 
 impl Error {
-    pub fn new(code: i32) -> Self {
+    #[must_use]
+    pub const fn new(code: i32) -> Self {
         Self { code }
     }
 
     /// Human-readable error string from libmpv. Never null — libmpv falls
     /// back to "unknown error" for out-of-range codes.
+    #[must_use]
     pub fn message(&self) -> &'static str {
         // SAFETY: mpv_error_string returns a pointer to a static string.
         let ptr = unsafe { sys::mpv_error_string(self.code) };
@@ -41,7 +43,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Wrap a libmpv return code into `Result<()>`. libmpv contract: `>= 0` on
 /// success, negative on failure.
-pub(crate) fn check(code: i32) -> Result<()> {
+pub const fn check(code: i32) -> Result<()> {
     if code >= 0 {
         Ok(())
     } else {

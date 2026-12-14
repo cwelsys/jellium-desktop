@@ -1,5 +1,7 @@
-//! Theme-color sink. Resets ThemeColor video mode on terminal playback
-//! events. Active-true setVideoMode fires from the web_browser path
+//! Theme-color sink.
+//!
+//! Resets `ThemeColor` video mode on terminal playback
+//! events. Active-true setVideoMode fires from the `web_browser` path
 //! on metadata arrival; that's not mpv-derived and stays out of the
 //! playback event stream, so it enters through
 //! [`jfn_playback_theme_video_mode_changed`] rather than [`deliver`].
@@ -20,7 +22,7 @@ fn cb_slot() -> &'static Mutex<Option<SetCb>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// Install the ThemeColor::setVideoMode setter. `cb == None` disables.
+/// Install the `ThemeColor::setVideoMode` setter. `cb == None` disables.
 pub fn jfn_playback_set_theme_video_mode_handler(cb: Option<SetCb>) {
     *cb_slot().lock() = cb;
 }
@@ -28,7 +30,8 @@ pub fn jfn_playback_set_theme_video_mode_handler(cb: Option<SetCb>) {
 /// Report a video-mode edge that did not come from mpv. The web path owns the
 /// active-true edge, which [`deliver`] never sees.
 pub fn jfn_playback_theme_video_mode_changed(active: bool) {
-    if let Some(cb) = *cb_slot().lock() {
+    let cb = *cb_slot().lock();
+    if let Some(cb) = cb {
         cb(active);
     }
 }
@@ -36,7 +39,8 @@ pub fn jfn_playback_theme_video_mode_changed(active: bool) {
 pub(crate) fn deliver(ev: &PlaybackEvent) {
     match ev.kind {
         PlaybackEventKind::Finished | PlaybackEventKind::Canceled | PlaybackEventKind::Error => {
-            if let Some(cb) = *cb_slot().lock() {
+            let cb = *cb_slot().lock();
+            if let Some(cb) = cb {
                 cb(false);
             }
             crate::chrome::set_video_active(false);

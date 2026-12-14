@@ -49,7 +49,9 @@ impl TitlebarControls for WaylandTitlebar {
     }
 
     fn start_resize(&self, edge: c_int) {
-        self.rt.root().start_resize(self.rt.seat(), edge as u32);
+        self.rt
+            .root()
+            .start_resize(self.rt.seat(), edge.cast_unsigned());
     }
 }
 
@@ -77,6 +79,7 @@ impl WindowVisibility for WaylandPlatform {
 }
 
 impl WaylandPlatform {
+    #[must_use]
     pub fn new(paint_request: Option<WlPaintOverride>) -> Self {
         let runtime = WlRuntime::install(paint_request);
         Self {
@@ -89,7 +92,7 @@ impl WaylandPlatform {
         }
     }
 
-    fn rt(&self) -> &'static WlRuntime {
+    const fn rt(&self) -> &'static WlRuntime {
         self.runtime
     }
 }
@@ -123,7 +126,7 @@ impl Platform for WaylandPlatform {
         _mpv: *mut c_void,
     ) -> LocalBoxFuture<'a, Result<(), jfn_platform_abi::PlatformInitError>> {
         Box::pin(async move {
-            crate::lifecycle::init(self.rt(), gpu).await?;
+            crate::lifecycle::init(self.rt(), gpu)?;
             jfn_linux_util::dbus::start(rt);
             Ok(())
         })
@@ -147,18 +150,20 @@ impl Platform for WaylandPlatform {
         stopped.map_err(|e| jfn_platform_abi::HostReleaseError::new("mpv proxy socket removal", e))
     }
 
-    fn alloc_surface(
-        &self,
-        initial: Visibility,
-        placement: jfn_platform_abi::SurfacePlacement,
-    ) -> SurfaceHandle {
-        SurfaceHandle::from_ptr(wl_ops::alloc_surface(self.rt(), initial, placement) as *mut c_void)
+    fn alloc_web_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Web)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
+    }
+
+    fn alloc_shell_overlay(&self) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        wl_ops::alloc_surface(self.rt(), jfn_platform_abi::Overlay::Shell)
+            .map(|p| SurfaceHandle::from_ptr(p.cast::<c_void>()))
     }
 
     fn free_surface(&self, s: SurfaceHandle) -> Result<(), jfn_platform_abi::DetachError> {
         wl_ops::free_surface(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
         )
     }
 
@@ -169,7 +174,7 @@ impl Platform for WaylandPlatform {
     ) -> Result<Presented, PaintFrame<'a>> {
         wl_ops::present(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
             frame,
         )
     }
@@ -179,30 +184,16 @@ impl Platform for WaylandPlatform {
     fn surface_window_target(&self, s: SurfaceHandle) -> Option<jfn_platform_abi::WindowTarget> {
         wl_ops::window_target(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
         )
     }
 
     fn set_surface_visibility(&self, s: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
         wl_ops::set_visibility(
             self.rt(),
-            s.as_ptr() as *mut crate::wl_state::PlatformSurface,
+            s.as_ptr().cast::<crate::wl_state::PlatformSurface>(),
             visibility,
         )
-    }
-
-    fn apply_stack(&self, ordered: &[SurfaceHandle]) -> Result<(), jfn_platform_abi::StackError> {
-        // SAFETY: a `&[SurfaceHandle]` (i.e. `&[*mut c_void]`) and a
-        // `&[*mut PlatformSurface]` have identical layout; each handle was
-        // minted by this backend's `alloc_surface`.
-        let typed: &[*mut crate::wl_state::PlatformSurface] = unsafe {
-            std::slice::from_raw_parts(
-                ordered.as_ptr() as *const *mut crate::wl_state::PlatformSurface,
-                ordered.len(),
-            )
-        };
-        wl_ops::restack(self.rt(), typed)
-            .map_err(|e| jfn_platform_abi::StackError::new("Wayland restack", e))
     }
 
     fn menu_delivery(
@@ -299,7 +290,9 @@ impl Platform for WaylandPlatform {
     }
 
     fn set_cursor(&self, shape: CursorShape) {
-        crate::input_lifecycle::set_cursor_active(self.rt(), shape);
+        if let Some(input) = self.rt().input() {
+            input.set_cursor(shape.as_raw().cast_unsigned());
+        }
     }
 
     fn set_idle_inhibit(&self, level: IdleInhibitLevel) {
@@ -395,7 +388,7 @@ impl Platform for WaylandPlatform {
     }
 }
 
-/// Build a boxed Wayland platform. Called from jfn_app_main on Linux when
+/// Build a boxed Wayland platform. Called from `jfn_app_main` on Linux when
 /// the selected backend is Wayland.
 pub fn make_wayland_platform(
     paint_request: Option<WlPaintOverride>,

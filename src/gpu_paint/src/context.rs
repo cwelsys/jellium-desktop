@@ -58,7 +58,7 @@ impl Surfaces {
         surface.configure(&self.device, config);
     }
 
-    pub(crate) fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
+    pub(crate) const fn pipeline(&self, alpha: AlphaSource) -> &wgpu::RenderPipeline {
         match alpha {
             AlphaSource::Premultiplied => &self.pipeline,
             AlphaSource::Straight => &self.pipeline_premultiplied,
@@ -75,6 +75,9 @@ impl Surfaces {
     /// connection on the real server. It also completes before mpv's VO thread
     /// is spawned; otherwise two threads read a half-populated ICD dispatch
     /// table and the NVIDIA proprietary driver crashes.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when no adapter or device can be opened.
     #[cfg(target_os = "linux")]
     pub async fn open(display: DisplayServer) -> Result<Self, SurfaceLost> {
         let instance = build_instance();
@@ -159,12 +162,15 @@ impl Surfaces {
 
     /// Whether this device can import shared buffers. Whether the producer can
     /// make them is not answered here.
-    pub fn can_import_shared(&self) -> bool {
+    pub const fn can_import_shared(&self) -> bool {
         self.can_import_shared
     }
 
     /// Bind a swapchain to one window. `size` seeds the swapchain extent; the
     /// surface takes its frame kind from the first frame presented to it.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_surface(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -177,6 +183,9 @@ impl Surfaces {
     ///
     /// Format, present mode and composite-alpha mode come from the same
     /// per-target policy [`Surface`] uses.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the window's surface cannot be created.
     pub fn new_swapchain(
         self: &Arc<Self>,
         target: WindowTarget,
@@ -185,7 +194,7 @@ impl Surfaces {
         Swapchain::new(Arc::clone(self), target, size)
     }
 
-    pub fn adapter(&self) -> &wgpu::Adapter {
+    pub const fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
     }
 
@@ -195,11 +204,11 @@ impl Surfaces {
         shared::adapter_luid(&self.adapter)
     }
 
-    pub fn device(&self) -> &wgpu::Device {
+    pub const fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub const fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 }
@@ -283,12 +292,12 @@ fn build_pipeline(
             module: shader,
             entry_point: Some("vs_main"),
             buffers: &[],
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: FORMAT,
                 blend: None,

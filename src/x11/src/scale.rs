@@ -10,9 +10,7 @@
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jfn_platform_abi::{
-    ExtentError, LogicalPoint, PhysicalPoint, PhysicalSize, Scale, WindowExtent, WindowPos,
-};
+use jfn_platform_abi::{ExtentError, PhysicalSize, Scale, WindowExtent};
 use x11rb::connection::Connection;
 use x11rb::resource_manager::new_from_resource_manager;
 use x11rb::rust_connection::RustConnection;
@@ -44,7 +42,7 @@ fn unanswered() -> Scale {
 ///
 /// `Xft.dpi` first, then the screen's own DPI. [`Scale::ONE`] when neither
 /// answered, logged once as this backend's decision.
-pub(crate) fn query_display_scale() -> Scale {
+pub fn query_display_scale() -> Scale {
     probe().unwrap_or_else(unanswered)
 }
 
@@ -58,22 +56,8 @@ fn probe() -> Option<Scale> {
 
 /// The scale X11 reports for the app window: the geometry thread's published
 /// scale once it has published one, else [`query_display_scale`].
-pub(crate) fn window_scale() -> Scale {
-    crate::x11_state::published_parent()
-        .map(|s| s.scale)
-        .unwrap_or_else(query_display_scale)
-}
-
-/// The scale X11 reports for `at`.
-///
-/// X11's DPI sources are per-server, not per-display, so every position
-/// names the same scale as [`query_display_scale`].
-pub(crate) fn display_scale(at: Option<WindowPos>) -> Scale {
-    tracing::trace!(
-        target: "x11::scale",
-        "X11 DPI is per-server, so {at:?} names the scale X11 reports"
-    );
-    query_display_scale()
+pub fn window_scale() -> Scale {
+    crate::x11_state::published_parent().map_or_else(query_display_scale, |s| s.scale)
 }
 
 /// Logs `raw` beside the quantized value whenever the two differ: the
@@ -81,7 +65,7 @@ pub(crate) fn display_scale(at: Option<WindowPos>) -> Scale {
 /// server reported.
 fn report(source: &str, raw: f64, scale: Scale) -> Scale {
     let unquantized = raw / BASE_DPI;
-    if unquantized == scale.as_f64() {
+    if unquantized.total_cmp(&scale.as_f64()).is_eq() {
         tracing::debug!(target: "x11::scale", "{source} {raw} DPI: scale {scale}");
     } else {
         tracing::debug!(
@@ -116,7 +100,7 @@ const MM_PER_INCH: f64 = 25.4;
 // the screen's DPI from its pixel and millimetre extents, quantized
 // rejects a zero millimetre extent, a non-finite DPI, and axes that
 // quantize to different half-steps
-pub(crate) fn screen_dpi_scale(
+pub fn screen_dpi_scale(
     width_px: u16,
     height_px: u16,
     width_mm: u16,
@@ -142,21 +126,14 @@ pub(crate) fn screen_dpi_scale(
 ///
 /// X11 publishes no logical size, so this backend divides the physical size
 /// by the scale it reports to name one.
-pub(crate) fn extent(physical: PhysicalSize, scale: Scale) -> Result<WindowExtent, ExtentError> {
+pub fn extent(physical: PhysicalSize, scale: Scale) -> Result<WindowExtent, ExtentError> {
     WindowExtent::new(physical, scale, physical.to_logical(scale)?)
-}
-
-/// The pointer position in the space `extent`'s logical size names.
-///
-/// The identity when no extent has been published.
-pub(crate) fn view_point(extent: Option<WindowExtent>, p: PhysicalPoint) -> LogicalPoint {
-    extent.map_or(LogicalPoint { x: p.x, y: p.y }, |e| e.to_logical_point(p))
 }
 
 /// Half-steps of 96 DPI, matching mpv's `x11_common.c`, so saved logical
 /// sizes round-trip across the ownership change. Rejects a result at or below
 /// 1.0.
-pub(crate) fn quantize_dpi(dpi: f64) -> Option<Scale> {
+pub fn quantize_dpi(dpi: f64) -> Option<Scale> {
     half_steps_to_scale(quantize_dpi_steps(dpi)?, dpi)
 }
 
@@ -184,7 +161,7 @@ fn quantize_dpi_steps(dpi: f64) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jfn_platform_abi::{COVERED_SCALES, LogicalSize};
+    use jfn_platform_abi::{COVERED_SCALES, LogicalPoint, LogicalSize, PhysicalPoint};
 
     fn scale(value: f64) -> Option<Scale> {
         Scale::from_f64(value)
@@ -252,13 +229,10 @@ mod tests {
                 let physical = LOGICAL.to_physical(s)?;
                 let e = extent(physical, s)?;
                 let logical = e.logical();
-                let last = view_point(
-                    Some(e),
-                    PhysicalPoint {
-                        x: physical.w - 1,
-                        y: physical.h - 1,
-                    },
-                );
+                let last = e.to_logical_point(PhysicalPoint {
+                    x: physical.w - 1,
+                    y: physical.h - 1,
+                });
                 Ok(last
                     == LogicalPoint {
                         x: logical.w - 1,
@@ -271,10 +245,6 @@ mod tests {
 
     #[test]
     fn a_pointer_maps_by_the_identity_before_the_first_published_extent() {
-        assert_eq!(
-            view_point(None, PhysicalPoint { x: 42, y: 7 }),
-            LogicalPoint { x: 42, y: 7 }
-        );
         let physical = PhysicalSize { w: 0, h: 720 };
         assert_eq!(
             extent(physical, Scale::ONE),
@@ -288,20 +258,5 @@ mod tests {
     #[test]
     fn an_unanswered_probe_reports_one() {
         assert_eq!(unanswered(), Scale::ONE);
-    }
-
-    #[test]
-    fn every_position_names_the_same_scale() {
-        let reported = query_display_scale();
-        let positions = [
-            None,
-            Some(WindowPos { x: 0, y: 0 }),
-            Some(WindowPos { x: 1920, y: 1080 }),
-            Some(WindowPos { x: -100, y: -100 }),
-        ];
-        assert_eq!(
-            positions.map(display_scale).to_vec(),
-            vec![reported; positions.len()]
-        );
     }
 }
