@@ -1,6 +1,5 @@
-//! The overlay's palette, ported from the former `web/overlay.css`.
-
 use iced_core::Color;
+use jfn_config::CurrentSettings;
 
 /// Every opaque pixel the shell overlay puts on screen belongs to a widget:
 /// the frame is always cleared fully transparent, so wherever no widget draws,
@@ -91,8 +90,8 @@ impl Palette {
     }
 
     #[must_use]
-    pub fn current() -> Self {
-        Self::named(&jfn_config::theme())
+    pub fn current(settings: &CurrentSettings) -> Self {
+        settings.read(|settings| Self::named(settings.theme()))
     }
 }
 
@@ -110,8 +109,8 @@ pub fn theme_label(name: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub fn publish_menu_palette() {
-    let menu = Palette::current().menu;
+pub fn publish_menu_palette(settings: &CurrentSettings) {
+    let menu = Palette::current(settings).menu;
     jfn_linux_util::menu::set_palette(jfn_linux_util::menu::MenuPalette {
         background: menu.background,
         border: menu.border,
@@ -123,7 +122,7 @@ pub fn publish_menu_palette() {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn publish_menu_palette() {}
+pub const fn publish_menu_palette(_settings: &CurrentSettings) {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MenuColors {
@@ -155,13 +154,8 @@ impl MenuColors {
     };
 }
 
-/// The buffered theme colour jellyfin-web last reported, [`BACKGROUND`] until
-/// it unlocks. The titlebar and the modal backdrop both paint it.
-pub fn chrome_background() -> Color {
-    from_rgb(jfn_color::theme::jfn_theme_color_current())
-}
-
-pub(crate) const fn from_rgb(value: u32) -> Color {
+pub(crate) const fn from_rgb(color: jfn_color::Rgb) -> Color {
+    let value = color.packed();
     rgb(
         ((value >> 16) & 0xff) as u8,
         ((value >> 8) & 0xff) as u8,

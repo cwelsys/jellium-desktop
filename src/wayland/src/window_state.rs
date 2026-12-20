@@ -60,7 +60,7 @@ pub enum BuildError {
     BelowOnePixel { w: i32, h: i32 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PublishError {
     #[error("window extent {w}x{h}: {source}")]
     Extent {
@@ -70,7 +70,7 @@ pub enum PublishError {
         source: BuildError,
     },
     #[error("window state placement: {0}")]
-    Placement(#[from] Unrepresentable),
+    Placement(#[from] wl_ops::PlacementError),
 }
 
 impl WindowExtent {
@@ -253,22 +253,6 @@ impl WindowState {
         )
     }
 
-    /// Records [`crate::scale::unstated`] as the scale this backend states, for
-    /// the one session where no source will ever state one: no
-    /// `wp_fractional_scale_manager_v1` to send `preferred_scale`, and an
-    /// output probe that answered nothing.
-    ///
-    /// [`WindowState::stated_scale`] and [`WindowState::publish`] read the
-    /// scale, not the absence, so this is where the absence stops for them.
-    /// Records nothing when a scale is already held.
-    pub(crate) fn resolve_unstated_scale(&self) {
-        let mut st = self.inner.write();
-        if st.scale.is_some() {
-            return;
-        }
-        st.scale = Some(crate::scale::unstated(&mut st.unstated));
-    }
-
     pub(crate) fn publish(
         &self,
         rt: &'static WlRuntime,
@@ -322,7 +306,7 @@ impl WindowState {
         &self,
         rt: &'static WlRuntime,
         present: bool,
-    ) -> Result<(), Unrepresentable> {
+    ) -> Result<(), wl_ops::PlacementError> {
         let decorations = rt.root().effective_decorations();
         let (fullscreen, changed) = {
             let mut st = self.inner.write();
@@ -349,13 +333,13 @@ impl WindowState {
         rt: &'static WlRuntime,
         fullscreen: bool,
         changed: bool,
-    ) -> Result<(), Unrepresentable> {
+    ) -> Result<(), wl_ops::PlacementError> {
         let placed = if rt.try_core().is_some() {
             wl_ops::on_configure(rt, fullscreen)
         } else {
             Ok(())
         };
-        jfn_platform_abi::notify_window_changed();
+        rt.playback().window_changes().notify();
         if changed && let Some(menu) = rt.menu() {
             menu.window_changed();
         }
@@ -426,30 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_will_state_no_scale_reports_and_publishes_one() {
+    fn a_session_that_states_no_scale_reports_one_and_publishes_none() {
         let st = WindowState::new();
         assert_eq!(st.stated_scale(), None);
-        st.resolve_unstated_scale();
-        let resolved = st.stated_scale();
-        assert_eq!(resolved.map(Scale120::scale), Some(st.scale()));
-        assert!(resolved.is_some());
-        let Some(logical) = WindowSize::new(1280, 720) else {
-            return;
-        };
-        let Some(scale) = resolved else {
-            return;
-        };
-        assert!(WindowExtent::build(logical, scale, WindowMode::Floating, 1).is_ok());
-    }
-
-    #[test]
-    fn a_resolved_absence_never_displaces_a_stated_scale() {
-        let st = WindowState::new();
-        let Some(stated) = wire(180) else {
-            return;
-        };
-        st.report_scale(stated);
-        st.resolve_unstated_scale();
-        assert_eq!(st.stated_scale(), Some(stated));
+        assert_eq!(st.scale(), Scale::ONE);
+        assert_eq!(st.stated_scale(), None);
     }
 }

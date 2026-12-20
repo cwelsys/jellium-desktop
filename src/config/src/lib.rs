@@ -1,18 +1,16 @@
+use jfn_paths::Directories;
 use jfn_platform_abi::{
     LogicalSize, PhysicalSize, ScreenName, WindowDecorations, WindowPlacement, WindowPos,
 };
-use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::thread::{self, JoinHandle};
-use tokio::sync::Notify;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 mod hardware_decode;
-pub use hardware_decode::{HWDEC_DEFAULT, Hwdec, UnknownHwdec, hwdec_options};
+pub use hardware_decode::{Hwdec, UnknownHwdec, hwdec_options};
 
 const DEVICE_NAME_MAX: usize = 64;
 
@@ -70,103 +68,93 @@ impl Default for Chrome {
     }
 }
 
-/// The settings.json document. Every key is optional on load; a key at its
-/// default is absent on save. Field order is the on-disk key order.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SettingsFile {
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     server_url: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_width: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_height: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_logical_width: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_logical_height: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_x: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_y: Option<i32>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_screen: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     window_maximized: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hwdec: Option<Hwdec>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_passthrough: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_exclusive: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio_channels: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     volume_boost: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     disable_gpu_compositing: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     transparent_titlebar: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     log_level: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     force_transcoding: Option<bool>,
 
     #[serde(
-        deserialize_with = "lenient_decorations",
+        deserialize_with = "window_decorations",
         skip_serializing_if = "Option::is_none"
     )]
     window_decorations: Option<WindowDecorations>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     hide_scrollbar: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     close_to_tray: Option<bool>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     theme: Option<String>,
 
-    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     device_name: Option<String>,
 }
 
-/// Reads any JSON value and yields `None` unless it deserializes as `T`, so a
-/// key of the wrong type is ignored instead of failing the whole load.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(T::deserialize(value).ok())
-}
-
-/// Decoration names outside the wire contract are ignored like any other
-/// malformed key.
-fn lenient_decorations<'de, D>(deserializer: D) -> Result<Option<WindowDecorations>, D::Error>
+fn window_decorations<'de, D>(deserializer: D) -> Result<Option<WindowDecorations>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let name: Option<String> = lenient(deserializer)?;
-    Ok(name.as_deref().and_then(WindowDecorations::parse))
+    let name = Option::<String>::deserialize(deserializer)?;
+    name.map(|name| {
+        WindowDecorations::parse(&name).ok_or_else(|| {
+            serde::de::Error::unknown_variant(&name, &["csd", "server", "serverThemed"])
+        })
+    })
+    .transpose()
 }
 
 /// The settings blob the web UI parses. `windowDecorations` is absent:
@@ -208,7 +196,7 @@ struct CliSettings<'a> {
 }
 
 impl SettingsData {
-    fn overlay(&mut self, file: SettingsFile) {
+    fn overlay(&mut self, file: SettingsFile) -> Result<(), UnusableGeometry> {
         if let Some(v) = file.server_url {
             self.server_url = v;
         }
@@ -236,35 +224,26 @@ impl SettingsData {
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 self.window.physical = Some(PhysicalSize { w, h });
             }
-            _ => {
-                eprintln!("[config] windowWidth/windowHeight ignored");
-                self.window.physical = None;
-            }
+            _ => return Err(UnusableGeometry::PhysicalSize),
         }
         match (file.window_logical_width, file.window_logical_height) {
             (None, None) => {}
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 self.window.logical = Some(LogicalSize { w, h });
             }
-            _ => {
-                eprintln!("[config] windowLogicalWidth/windowLogicalHeight ignored");
-                self.window.logical = None;
-            }
+            _ => return Err(UnusableGeometry::LogicalSize),
         }
-        let screen = file.window_screen.and_then(ScreenName::new);
+        let screen = file
+            .window_screen
+            .map(|name| ScreenName::new(name).ok_or(UnusableGeometry::Screen))
+            .transpose()?;
         match (file.window_x, file.window_y) {
-            (None, None) => {
-                if screen.is_some() {
-                    eprintln!("[config] windowScreen ignored: no windowX/windowY is saved");
-                }
-            }
+            (None, None) if screen.is_some() => return Err(UnusableGeometry::Screen),
+            (None, None) => {}
             (Some(x), Some(y)) => {
                 self.window.placement = Some(WindowPlacement::new(screen, WindowPos { x, y }));
             }
-            (Some(_), None) | (None, Some(_)) => {
-                eprintln!("[config] windowX/windowY ignored: only one is saved");
-                self.window.placement = None;
-            }
+            (Some(_), None) | (None, Some(_)) => return Err(UnusableGeometry::Position),
         }
         if let Some(v) = file.window_maximized {
             self.window.maximized = v;
@@ -293,6 +272,7 @@ impl SettingsData {
         if let Some(v) = file.theme {
             self.theme = v;
         }
+        Ok(())
     }
 
     fn to_file(&self) -> SettingsFile {
@@ -329,7 +309,7 @@ impl SettingsData {
         }
     }
 
-    fn cli_json(&self) -> String {
+    fn cli_json(&self) -> Result<String, SettingsError> {
         let view = CliSettings {
             hwdec: self.hwdec,
             audio_passthrough: (!self.audio_passthrough.is_empty())
@@ -343,229 +323,343 @@ impl SettingsData {
             force_transcoding: self.force_transcoding,
             hide_scrollbar: self.chrome.hide_scrollbar,
             device_name: (!self.device_name.is_empty()).then_some(self.device_name.as_str()),
-            device_name_default: default_device_name(),
+            device_name_default: default_device_name()?,
             hwdec_options: hwdec_options(),
         };
-        serde_json::to_string(&view).unwrap_or_default()
+        serde_json::to_string(&view).map_err(SettingsError::Encode)
     }
 }
 
-struct State {
+/// The settings read from their file, with every change made since.
+pub struct Settings {
     data: SettingsData,
+    /// The file they were read from and are saved to.
     path: PathBuf,
 }
 
-fn state() -> &'static Mutex<State> {
-    STATE.get_or_init(|| {
-        Mutex::new(State {
-            data: SettingsData::default(),
-            path: PathBuf::new(),
+/// The settings as they are now, shared by everything that reads or changes
+/// them. Every clone names the same settings.
+#[derive(Clone)]
+pub struct CurrentSettings {
+    values: watch::Sender<Settings>,
+    saves: UnboundedSender<SaveRequest>,
+}
+
+impl CurrentSettings {
+    /// Reads the settings as they are now. They cannot change until `read`
+    /// returns, and nothing it returns can hold them.
+    pub fn read<T>(&self, read: impl FnOnce(&Settings) -> T) -> T {
+        read(&self.values.borrow())
+    }
+
+    /// Follows every change made to the settings from now on.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Settings> {
+        self.values.subscribe()
+    }
+
+    /// Changes the settings and saves them.
+    ///
+    /// # Errors
+    /// Fails once the writer has ended.
+    pub fn change(&self, change: impl FnOnce(&mut Settings)) -> Result<(), SettingsError> {
+        self.values.send_modify(change);
+        self.save()
+    }
+
+    /// Saves the settings as they are now.
+    ///
+    /// # Errors
+    /// Fails once the writer has ended.
+    pub fn save(&self) -> Result<(), SettingsError> {
+        self.saves
+            .send(SaveRequest::Save)
+            .map_err(|_ended| SettingsError::WorkerStopped)
+    }
+}
+
+enum SaveRequest {
+    Save,
+    Stop,
+}
+
+/// Owns the settings file: the only writer of it, on a thread of its own. Saves
+/// requested while a write runs are written as one, the newest.
+pub struct SettingsWriter {
+    current: CurrentSettings,
+    worker: JoinHandle<()>,
+}
+
+impl SettingsWriter {
+    /// `on_failure` takes each failed save, on the writer's thread. The writer
+    /// goes on to the saves requested after it.
+    ///
+    /// # Errors
+    /// Fails when the writer's runtime or thread cannot be created.
+    pub fn start(
+        settings: Settings,
+        on_failure: impl Fn(SettingsError) + Send + 'static,
+    ) -> Result<Self, SettingsError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(SettingsError::WorkerRuntime)?;
+        let (values, newest) = watch::channel(settings);
+        let (saves, requested) = unbounded_channel();
+        let worker = std::thread::Builder::new()
+            .name("settings-writer".into())
+            .spawn(move || runtime.block_on(write_requested(requested, newest, on_failure)))
+            .map_err(SettingsError::WorkerThread)?;
+        Ok(Self {
+            current: CurrentSettings { values, saves },
+            worker,
         })
-    })
+    }
+
+    #[must_use]
+    pub fn current(&self) -> CurrentSettings {
+        self.current.clone()
+    }
+
+    /// Writes the saves requested so far, then ends the writer. Later requests
+    /// fail.
+    ///
+    /// # Errors
+    /// Fails when the writer's thread panicked.
+    pub fn stop(self) -> Result<(), SettingsError> {
+        let stopping = self.current.saves.send(SaveRequest::Stop);
+        self.worker
+            .join()
+            .map_err(|_panic| SettingsError::WorkerPanicked)?;
+        stopping.map_err(|_ended| SettingsError::WorkerStopped)
+    }
 }
 
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
-
-// Single persistent background save worker. save_async() coalesces into
-// SavePending::data (only the newest snapshot survives); the worker wakes,
-// writes the latest snapshot, then waits again. Shutdown drains any queued
-// write and joins the thread so nothing is lost at exit.
-
-/// Coalescing slot for the background writer: only the newest snapshot
-/// survives, and `stop` both drains the slot and ends the worker.
-struct SavePending {
-    data: Option<SettingsData>,
-    path: PathBuf,
-    stop: bool,
-}
-
-struct SaveWorker {
-    pending: Mutex<SavePending>,
-    /// Signalled after every change to `pending` the worker must see. A
-    /// signal sent while the worker is writing is kept for its next wait.
-    wake: Notify,
-    /// `Some` exactly while the worker thread is running; taken by shutdown.
-    handle: Mutex<Option<JoinHandle<()>>>,
-}
-
-static SAVE_WORKER: OnceLock<SaveWorker> = OnceLock::new();
-
-fn save_worker() -> &'static SaveWorker {
-    SAVE_WORKER.get_or_init(|| SaveWorker {
-        pending: Mutex::new(SavePending {
-            data: None,
-            path: PathBuf::new(),
-            stop: false,
-        }),
-        wake: Notify::new(),
-        handle: Mutex::new(None),
-    })
-}
-
-/// The body of the worker's own thread (the writes block), run as one async
-/// loop on that thread's private runtime; its only wait is on `wake`.
-async fn save_worker_loop(w: &'static SaveWorker) {
+async fn write_requested(
+    mut requested: UnboundedReceiver<SaveRequest>,
+    newest: watch::Receiver<Settings>,
+    on_failure: impl Fn(SettingsError),
+) {
+    let mut unsaved = false;
     loop {
-        // A stop with a snapshot still queued writes it, then exits on the
-        // next pass with an empty slot.
-        let next = {
-            let mut p = w.pending.lock();
-            match p.data.take() {
-                Some(data) => Some((data, p.path.clone())),
-                None if p.stop => return,
-                None => None,
+        // Waits only with nothing left to write.
+        let request = if unsaved {
+            requested.try_recv().ok()
+        } else {
+            match requested.recv().await {
+                Some(request) => Some(request),
+                None => return,
             }
         };
-        match next {
-            Some((data, path)) => {
-                save_data(&path, &data);
+        match request {
+            Some(SaveRequest::Save) => unsaved = true,
+            // What was requested before the close is still received.
+            Some(SaveRequest::Stop) => requested.close(),
+            None => {
+                unsaved = false;
+                if let Err(error) = write_newest(&newest) {
+                    on_failure(error);
+                }
             }
-            None => w.wake.notified().await,
         }
     }
 }
 
-fn save_data(path: &Path, data: &SettingsData) -> bool {
-    let Ok(mut text) = serde_json::to_string_pretty(&data.to_file()) else {
-        return false;
+fn write_newest(newest: &watch::Receiver<Settings>) -> Result<(), SettingsError> {
+    // Released before the write, so no change waits for the disk.
+    let (path, file) = {
+        let settings = newest.borrow();
+        (settings.path.clone(), settings.data.to_file())
     };
+    let mut text = serde_json::to_string_pretty(&file).map_err(SettingsError::Encode)?;
     text.push('\n');
-    let _guard = SAVE_LOCK.lock();
-    jfn_paths::write_atomic(path, text.as_bytes()).is_ok()
+    jfn_paths::write_atomic(&path, text.as_bytes())
+        .map_err(|source| SettingsError::Write { path, source })
 }
 
-// =====================================================================
-// Public Rust API
-// =====================================================================
-
-/// Initialize the settings store with the on-disk path. Idempotent: only the
-/// first call sets the path; subsequent calls are ignored.
-pub fn settings_init(path: &Path) {
-    let mut st = state().lock();
-    if st.path.as_os_str().is_empty() {
-        st.path = path.to_path_buf();
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UnusableGeometry {
+    #[error("windowWidth and windowHeight are not one positive size")]
+    PhysicalSize,
+    #[error("windowLogicalWidth and windowLogicalHeight are not one positive size")]
+    LogicalSize,
+    #[error("windowScreen names no screen that windowX and windowY are on")]
+    Screen,
+    #[error("only one of windowX and windowY is saved")]
+    Position,
 }
 
-/// Load settings from the configured path. Missing keys keep their defaults.
-/// Returns false if the file is missing or contains invalid JSON.
-#[must_use]
-pub fn settings_load() -> bool {
-    let mut st = state().lock();
-    let path = st.path.clone();
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(file) = serde_json::from_str::<SettingsFile>(&contents) else {
-        return false;
-    };
-    st.data.overlay(file);
-    true
-}
+#[derive(Debug, thiserror::Error)]
+#[error("this machine's name: {0}")]
+pub struct DeviceNameError(#[from] std::env::VarError);
 
-/// Serialize current state and atomically write to the configured path.
-#[must_use]
-pub fn settings_save() -> bool {
-    let (path, snap) = {
-        let st = state().lock();
-        (st.path.clone(), st.data.clone())
-    };
-    save_data(&path, &snap)
-}
-
-/// Snapshot current state and hand it to the background save worker.
-///
-/// Repeated
-/// calls coalesce: only the most recent snapshot is written. The worker is
-/// started lazily on the first call. After [`settings_shutdown_save_worker`]
-/// this becomes a no-op.
-pub fn settings_save_async() {
-    let (path, snap) = {
-        let st = state().lock();
-        (st.path.clone(), st.data.clone())
-    };
-    let w = save_worker();
-    // Hold `handle` across the spawn so a second caller racing in between the
-    // enqueue and the JoinHandle store can't observe a started worker before
-    // the thread actually exists.
-    let mut handle = w.handle.lock();
-    {
-        let mut p = w.pending.lock();
-        if p.stop {
-            return;
-        }
-        p.data = Some(snap);
-        p.path = path;
-    }
-    w.wake.notify_one();
-    if handle.is_none() {
-        match tokio::runtime::Builder::new_current_thread().build() {
-            Ok(rt) => *handle = Some(thread::spawn(move || rt.block_on(save_worker_loop(w)))),
-            Err(e) => eprintln!("[config] save worker runtime failed: {e}"),
-        }
-    }
-}
-
-/// Stop the background save worker after draining any pending write. Safe to
-/// call if the worker was never started; safe to call multiple times.
-///
-/// # Errors
-/// Fails with the panic of the save worker thread.
-pub fn settings_shutdown_save_worker() -> thread::Result<()> {
-    let Some(w) = SAVE_WORKER.get() else {
-        return Ok(());
-    };
-    if std::mem::replace(&mut w.pending.lock().stop, true) {
-        return Ok(());
-    }
-    w.wake.notify_one();
-    let handle = w.handle.lock().take();
-    handle.map_or(Ok(()), JoinHandle::join)
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("config directory: {0}")]
+    Directory(#[source] std::io::Error),
+    #[error("settings read from {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("settings in {}: {source}", path.display())]
+    Malformed {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("settings in {}: {source}", path.display())]
+    Geometry {
+        path: PathBuf,
+        source: UnusableGeometry,
+    },
+    #[error(transparent)]
+    DeviceName(#[from] DeviceNameError),
+    #[error("settings encoding: {0}")]
+    Encode(#[source] serde_json::Error),
+    #[error("settings write to {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("settings writer runtime: {0}")]
+    WorkerRuntime(#[source] std::io::Error),
+    #[error("settings writer thread: {0}")]
+    WorkerThread(#[source] std::io::Error),
+    #[error("the settings writer has stopped")]
+    WorkerStopped,
+    #[error("the settings writer panicked")]
+    WorkerPanicked,
 }
 
 macro_rules! string_accessors {
-    ($getter:ident, $setter:ident, $field:ident) => {
-        pub fn $getter() -> String {
-            state().lock().data.$field.clone()
+    ($getter:ident, $setter:ident) => {
+        #[must_use]
+        pub fn $getter(&self) -> &str {
+            &self.data.$getter
         }
-        pub fn $setter(v: &str) {
-            state().lock().data.$field = v.to_string();
+        pub fn $setter(&mut self, v: &str) {
+            self.data.$getter = v.to_string();
         }
     };
 }
 
 macro_rules! bool_accessors {
-    ($getter:ident, $setter:ident, $field:ident) => {
-        pub fn $getter() -> bool {
-            state().lock().data.$field
+    ($getter:ident, $setter:ident, $($field:ident).+) => {
+        #[must_use]
+        pub const fn $getter(&self) -> bool {
+            self.data.$($field).+
         }
-        pub fn $setter(v: bool) {
-            state().lock().data.$field = v;
+        pub const fn $setter(&mut self, v: bool) {
+            self.data.$($field).+ = v;
         }
     };
 }
 
-string_accessors!(server_url, set_server_url, server_url);
+impl Settings {
+    /// Reads the settings file in the config directory. Missing keys keep their
+    /// defaults, and so does every key when the file does not exist yet.
+    ///
+    /// # Errors
+    /// Fails when there is no config directory, or when the file cannot be read,
+    /// contains invalid JSON, or holds a key whose value is not one the setting
+    /// takes.
+    pub fn load(directories: &Directories) -> Result<Self, SettingsError> {
+        let path = directories
+            .config_dir()
+            .map_err(SettingsError::Directory)?
+            .join("settings.json");
+        let mut data = SettingsData::default();
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { data, path });
+            }
+            Err(source) => return Err(SettingsError::Read { path, source }),
+        };
+        let file = match serde_json::from_str::<SettingsFile>(&contents) {
+            Ok(file) => file,
+            Err(source) => return Err(SettingsError::Malformed { path, source }),
+        };
+        match data.overlay(file) {
+            Ok(()) => Ok(Self { data, path }),
+            Err(source) => Err(SettingsError::Geometry { path, source }),
+        }
+    }
 
-#[must_use]
-pub fn hwdec() -> Hwdec {
-    state().lock().data.hwdec
-}
+    string_accessors!(server_url, set_server_url);
 
-pub fn set_hwdec(v: Hwdec) {
-    state().lock().data.hwdec = v;
-}
-string_accessors!(audio_passthrough, set_audio_passthrough, audio_passthrough);
-string_accessors!(audio_channels, set_audio_channels, audio_channels);
-string_accessors!(volume_boost, set_volume_boost, volume_boost);
-string_accessors!(theme, set_theme, theme);
+    #[must_use]
+    pub const fn hwdec(&self) -> Hwdec {
+        self.data.hwdec
+    }
 
-/// What the volume slider's 100% maps to at mpv. Empty, unity and garbage all
-/// fall back to 1.
-#[must_use]
-pub fn volume_scale() -> f64 {
-    scale_of(&volume_boost())
+    pub const fn set_hwdec(&mut self, v: Hwdec) {
+        self.data.hwdec = v;
+    }
+
+    string_accessors!(audio_passthrough, set_audio_passthrough);
+    string_accessors!(audio_channels, set_audio_channels);
+    string_accessors!(volume_boost, set_volume_boost);
+    string_accessors!(theme, set_theme);
+    string_accessors!(log_level, set_log_level);
+
+    /// What the volume slider's 100% maps to at mpv. Empty, unity and garbage all
+    /// fall back to 1.
+    #[must_use]
+    pub fn volume_scale(&self) -> f64 {
+        scale_of(self.volume_boost())
+    }
+
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.data.device_name
+    }
+
+    /// Setter for `device_name`.
+    ///
+    /// Trims and collapses whitespace, truncates to the
+    /// server's 64-char `DeviceName` column limit, and clears the override when the
+    /// result matches `platform_default` (so hostname changes propagate
+    /// automatically on the next launch).
+    pub fn set_device_name(&mut self, raw: &str, platform_default: &str) {
+        self.data.device_name = normalize_device_name(raw, platform_default);
+    }
+
+    bool_accessors!(audio_exclusive, set_audio_exclusive, audio_exclusive);
+    bool_accessors!(
+        transparent_titlebar,
+        set_transparent_titlebar,
+        chrome.transparent_titlebar
+    );
+    bool_accessors!(force_transcoding, set_force_transcoding, force_transcoding);
+
+    /// The user's explicit decoration choice, unresolved; `None` when unset.
+    #[must_use]
+    pub const fn configured_window_decorations(&self) -> Option<WindowDecorations> {
+        self.data.chrome.decorations
+    }
+
+    pub const fn set_window_decorations(&mut self, v: Option<WindowDecorations>) {
+        self.data.chrome.decorations = v;
+    }
+
+    bool_accessors!(hide_scrollbar, set_hide_scrollbar, chrome.hide_scrollbar);
+    bool_accessors!(close_to_tray, set_close_to_tray, chrome.close_to_tray);
+
+    #[must_use]
+    pub const fn window_geometry(&self) -> &JfnWindowGeometry {
+        &self.data.window
+    }
+
+    pub fn set_window_geometry(&mut self, g: JfnWindowGeometry) {
+        self.data.window = g;
+    }
+
+    /// # Errors
+    /// Fails when this machine's name cannot be read or the settings cannot be
+    /// encoded.
+    pub fn cli_json(&self) -> Result<String, SettingsError> {
+        self.data.cli_json()
+    }
 }
 
 fn scale_of(boost: &str) -> f64 {
@@ -573,12 +667,6 @@ fn scale_of(boost: &str) -> f64 {
         Ok(v) if v.is_finite() && v > 0.0 => v / 100.0,
         _ => 1.0,
     }
-}
-string_accessors!(log_level, set_log_level, log_level);
-
-#[must_use]
-pub fn device_name() -> String {
-    state().lock().data.device_name.clone()
 }
 
 /// Clamp to the server's 64-byte `DeviceName` column, never splitting a
@@ -594,109 +682,22 @@ fn truncate_device_name(s: &mut String) {
     s.truncate(end);
 }
 
+/// # Errors
+/// Fails when the hostname is not Unicode.
 #[cfg(unix)]
-#[must_use]
-pub fn default_device_name() -> String {
-    let mut s = gethostname::gethostname().to_string_lossy().into_owned();
+pub fn default_device_name() -> Result<String, DeviceNameError> {
+    let mut s = gethostname::gethostname()
+        .into_string()
+        .map_err(std::env::VarError::NotUnicode)?;
     truncate_device_name(&mut s);
-    s
+    Ok(s)
 }
 
 #[cfg(windows)]
-pub fn default_device_name() -> String {
-    let mut s = std::env::var("COMPUTERNAME").unwrap_or_default();
+pub fn default_device_name() -> Result<String, DeviceNameError> {
+    let mut s = std::env::var("COMPUTERNAME")?;
     truncate_device_name(&mut s);
-    s
-}
-
-/// Setter for `device_name`.
-///
-/// Trims and collapses whitespace, truncates to the
-/// server's 64-char `DeviceName` column limit, and clears the override when the
-/// result matches `platform_default` (so hostname changes propagate
-/// automatically on the next launch).
-pub fn set_device_name(raw: &str, platform_default: &str) {
-    let cleaned = normalize_device_name(raw, platform_default);
-    state().lock().data.device_name = cleaned;
-}
-
-bool_accessors!(audio_exclusive, set_audio_exclusive, audio_exclusive);
-bool_accessors!(
-    disable_gpu_compositing,
-    set_disable_gpu_compositing,
-    disable_gpu_compositing
-);
-#[must_use]
-pub fn transparent_titlebar() -> bool {
-    state().lock().data.chrome.transparent_titlebar
-}
-
-pub fn set_transparent_titlebar(v: bool) {
-    state().lock().data.chrome.transparent_titlebar = v;
-}
-bool_accessors!(force_transcoding, set_force_transcoding, force_transcoding);
-/// The user's explicit decoration choice, unresolved; `None` when unset.
-#[must_use]
-pub fn configured_window_decorations() -> Option<WindowDecorations> {
-    state().lock().data.chrome.decorations
-}
-
-/// Browser-process only: falls back to the installed `Platform`, which panics
-/// if absent.
-#[must_use]
-pub fn window_decorations_mode() -> WindowDecorations {
-    let configured = state().lock().data.chrome.decorations;
-    jfn_platform_abi::resolve_window_decorations(configured)
-}
-
-#[must_use]
-pub fn window_decorations() -> String {
-    window_decorations_mode().as_str().to_string()
-}
-pub fn set_window_decorations(v: Option<&str>) {
-    state().lock().data.chrome.decorations = v.and_then(WindowDecorations::parse);
-}
-
-/// True when the app draws its own (client-side) titlebar.
-#[must_use]
-pub fn client_side_decorations() -> bool {
-    window_decorations_mode() == WindowDecorations::Csd
-}
-#[must_use]
-pub fn titlebar_theme_color() -> bool {
-    window_decorations_mode() == WindowDecorations::ServerThemed
-}
-#[must_use]
-pub fn hide_scrollbar() -> bool {
-    state().lock().data.chrome.hide_scrollbar
-}
-
-pub fn set_hide_scrollbar(v: bool) {
-    state().lock().data.chrome.hide_scrollbar = v;
-}
-
-#[must_use]
-pub fn close_to_tray() -> bool {
-    state().lock().data.chrome.close_to_tray
-}
-
-pub fn set_close_to_tray(v: bool) {
-    state().lock().data.chrome.close_to_tray = v;
-}
-
-#[must_use]
-pub fn window_geometry() -> JfnWindowGeometry {
-    state().lock().data.window.clone()
-}
-
-pub fn set_window_geometry(g: JfnWindowGeometry) {
-    state().lock().data.window = g;
-}
-
-#[must_use]
-pub fn cli_json() -> String {
-    let snap = state().lock().data.clone();
-    snap.cli_json()
+    Ok(s)
 }
 
 fn normalize_device_name(raw: &str, platform_default: &str) -> String {
@@ -729,8 +730,9 @@ fn normalize_device_name(raw: &str, platform_default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        LogicalSize, PhysicalSize, ScreenName, SettingsData, SettingsFile, WindowDecorations,
-        WindowPlacement, WindowPos, default_device_name, normalize_device_name, scale_of,
+        LogicalSize, PhysicalSize, ScreenName, SettingsData, SettingsFile, UnusableGeometry,
+        WindowDecorations, WindowPlacement, WindowPos, default_device_name, normalize_device_name,
+        scale_of,
     };
 
     const PLATFORM: &str = "platform-host";
@@ -771,7 +773,7 @@ mod tests {
     fn loaded(json: &str) -> SettingsData {
         let file: SettingsFile = serde_json::from_str(json).expect("valid json");
         let mut data = SettingsData::default();
-        data.overlay(file);
+        data.overlay(file).expect("usable geometry");
         data
     }
 
@@ -931,14 +933,20 @@ mod tests {
     }
 
     #[test]
-    fn wrong_typed_key_is_ignored_and_rest_of_file_loads() {
-        let data = loaded(concat!(
-            r#"{"windowWidth":"wide","windowHeight":900,"#,
-            r#""serverUrl":"http://host","hideScrollbar":7}"#,
-        ));
-        assert_eq!(data.window.physical, None);
-        assert!(data.chrome.hide_scrollbar);
-        assert_eq!(data.server_url, "http://host");
+    fn a_wrong_typed_key_fails_the_load() {
+        for (json, reason) in [
+            (
+                r#"{"windowWidth":"wide","windowHeight":900,"serverUrl":"http://host"}"#,
+                r#"invalid type: string "wide", expected i32"#,
+            ),
+            (
+                r#"{"serverUrl":"http://host","hideScrollbar":7}"#,
+                "invalid type: integer `7`, expected a boolean",
+            ),
+        ] {
+            let error = serde_json::from_str::<SettingsFile>(json).expect_err(json);
+            assert!(error.to_string().starts_with(reason), "{json}: {error}");
+        }
     }
 
     #[test]
@@ -950,18 +958,32 @@ mod tests {
         assert_eq!(data.window.physical, Some(PhysicalSize { w: 1600, h: 900 }));
         assert_eq!(data.window.logical, Some(LogicalSize { w: 1280, h: 720 }));
 
-        for json in [
-            r#"{"windowWidth":1600,"windowLogicalWidth":1280}"#,
-            concat!(
-                r#"{"windowWidth":0,"windowHeight":900,"#,
-                r#""windowLogicalWidth":1280,"windowLogicalHeight":0}"#,
+        for (json, unusable) in [
+            (r#"{"windowWidth":1600}"#, UnusableGeometry::PhysicalSize),
+            (
+                r#"{"windowLogicalWidth":1280}"#,
+                UnusableGeometry::LogicalSize,
             ),
-            concat!(
-                r#"{"windowWidth":-1600,"windowHeight":900,"#,
-                r#""windowLogicalWidth":1280,"windowLogicalHeight":-720}"#,
+            (
+                r#"{"windowWidth":0,"windowHeight":900}"#,
+                UnusableGeometry::PhysicalSize,
+            ),
+            (
+                r#"{"windowLogicalWidth":1280,"windowLogicalHeight":0}"#,
+                UnusableGeometry::LogicalSize,
+            ),
+            (
+                r#"{"windowWidth":-1600,"windowHeight":900}"#,
+                UnusableGeometry::PhysicalSize,
+            ),
+            (
+                r#"{"windowLogicalWidth":1280,"windowLogicalHeight":-720}"#,
+                UnusableGeometry::LogicalSize,
             ),
         ] {
-            let data = loaded(json);
+            let file: SettingsFile = serde_json::from_str(json).expect("valid json");
+            let mut data = SettingsData::default();
+            assert_eq!(data.overlay(file), Err(unusable), "{json}");
             assert_eq!(data.window.physical, None, "{json}");
             assert_eq!(data.window.logical, None, "{json}");
             let text = serde_json::to_string(&data.to_file()).expect("serializes");
@@ -996,30 +1018,46 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_or_empty_window_screen_names_the_primary() {
-        for json in [
-            r#"{"windowX":100,"windowY":50}"#,
-            r#"{"windowX":100,"windowY":50,"windowScreen":""}"#,
+    fn an_absent_window_screen_names_the_primary_and_an_unnamed_one_fails_the_load() {
+        let data = loaded(r#"{"windowX":100,"windowY":50}"#);
+        assert_eq!(
+            data.window.placement,
+            Some(WindowPlacement::new(None, WindowPos { x: 100, y: 50 }))
+        );
+        let text = serde_json::to_string(&data.to_file()).expect("serializes");
+        assert!(!text.contains("windowScreen"));
+
+        let file: SettingsFile =
+            serde_json::from_str(r#"{"windowX":100,"windowY":50,"windowScreen":""}"#)
+                .expect("valid json");
+        let mut data = SettingsData::default();
+        assert_eq!(data.overlay(file), Err(UnusableGeometry::Screen));
+        assert_eq!(data.window.placement, None);
+
+        let error = serde_json::from_str::<SettingsFile>(
             r#"{"windowX":100,"windowY":50,"windowScreen":7}"#,
-        ] {
-            let data = loaded(json);
-            assert_eq!(
-                data.window.placement,
-                Some(WindowPlacement::new(None, WindowPos { x: 100, y: 50 })),
-                "{json}"
-            );
-            let text = serde_json::to_string(&data.to_file()).expect("serializes");
-            assert!(!text.contains("windowScreen"), "{json}");
-        }
+        )
+        .expect_err("a screen name is a string");
+        assert!(
+            error
+                .to_string()
+                .starts_with("invalid type: integer `7`, expected a string"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn a_window_screen_without_a_position_is_ignored() {
-        for json in [
-            r#"{"windowScreen":"DISPLAY2"}"#,
-            r#"{"windowX":100,"windowScreen":"DISPLAY2"}"#,
+    fn a_window_screen_without_a_position_fails_the_load() {
+        for (json, unusable) in [
+            (r#"{"windowScreen":"DISPLAY2"}"#, UnusableGeometry::Screen),
+            (
+                r#"{"windowX":100,"windowScreen":"DISPLAY2"}"#,
+                UnusableGeometry::Position,
+            ),
         ] {
-            let data = loaded(json);
+            let file: SettingsFile = serde_json::from_str(json).expect("valid json");
+            let mut data = SettingsData::default();
+            assert_eq!(data.overlay(file), Err(unusable), "{json}");
             assert_eq!(data.window.placement, None, "{json}");
             let text = serde_json::to_string(&data.to_file()).expect("serializes");
             assert!(!text.contains("windowScreen"), "{json}");
@@ -1027,10 +1065,19 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_and_unknown_decorations_are_ignored() {
-        let data = loaded(r#"{"nope":1,"windowDecorations":"fancy","serverUrl":"u"}"#);
+    fn unknown_keys_are_ignored_and_unknown_decorations_fail_the_load() {
+        let data = loaded(r#"{"nope":1,"serverUrl":"u"}"#);
         assert_eq!(data.chrome.decorations, None);
         assert_eq!(data.server_url, "u");
+
+        let error = serde_json::from_str::<SettingsFile>(
+            r#"{"windowDecorations":"fancy","serverUrl":"u"}"#,
+        )
+        .expect_err("no such decorations");
+        assert!(
+            error.to_string().starts_with("unknown variant `fancy`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1055,7 +1102,7 @@ mod tests {
             device_name: "box".into(),
             ..SettingsData::default()
         };
-        let text = data.cli_json();
+        let text = data.cli_json().expect("serializes");
         assert_eq!(
             keys(&text),
             [
@@ -1072,7 +1119,7 @@ mod tests {
         assert!(text.contains(&format!(r#""hwdecOptions":{options}"#)));
         assert!(text.contains(&format!(
             r#""deviceNameDefault":"{}""#,
-            default_device_name()
+            default_device_name().expect("the hostname is Unicode")
         )));
     }
 

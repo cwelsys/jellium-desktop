@@ -13,18 +13,21 @@
 //! window.
 
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use jfn_input::PointerFocus;
+use jfn_color::Rgb;
+use jfn_input::{PointerFocus, Router};
 use jfn_platform_abi::cursor::CursorShape;
 use jfn_platform_abi::{
-    BootGeometry, HostReleaseError, MenuHandle, PlatformInitError, Scale, WindowExtent,
-    WindowStateError, notify_window_changed,
+    BootGeometry, DetachError, HostReleaseError, MenuHandle, PlatformError, PlatformInitError,
+    Scale, WindowExtent, WindowStateError,
 };
 use parking_lot::Mutex;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
@@ -42,10 +45,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use jfn_playback::shutdown::jfn_shutdown_initiate;
+use jfn_playback::CoordinatorHandle;
+use jfn_playback::lifecycle::LifecycleEvent;
+use jfn_playback::sink_core::RunningSink;
 
-use crate::menu::{MenuState, Pending};
+use crate::input::PointerError;
+use crate::menu::{MenuState, MenuTrackError, Pending};
 use crate::monitor::Monitor;
+use crate::render::Renderer;
 use crate::window::Sample;
 
 /// Wakes the window thread to drain [`Command`]s.
@@ -54,28 +61,92 @@ const WM_JFN_COMMAND: u32 = WM_APP + 0x100;
 const CLASS_NAME: PCWSTR = w!("JelliumDesktopWindow");
 
 const PROCESSED: LRESULT = LRESULT(0);
+const CREATION_REFUSED: LRESULT = LRESULT(0);
 const NO_USER_DATA: isize = 0;
+
+const GET_MESSAGE_QUIT: i32 = 0;
+const GET_MESSAGE_FAILED: i32 = -1;
 
 /// A request carried to the window thread.
 pub(crate) enum Command {
     SetFullscreen(bool),
     ToggleFullscreen,
     SetCursor(CursorShape),
+    SetCaptionColor(Rgb),
     OpenMenu {
         handle: MenuHandle,
         pending: Pending,
     },
-    EndMenu(MenuHandle),
-    ShutdownMenus,
+    EndMenu(crate::menu::EndedMenu),
     Destroy,
 }
 
 /// The window once its thread has created it.
+#[derive(Clone)]
 struct Live {
     /// The HWND, kept as an integer so [`HostWindow`] is `Send + Sync`.
     hwnd: isize,
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<Option<Sample>>,
+}
+
+impl Live {
+    fn post(&self, command: Command) -> Result<(), WindowCommandError> {
+        self.commands
+            .send(command)
+            .map_err(|_| WindowCommandError::Ended)?;
+        let hwnd = HWND(self.hwnd as *mut std::ffi::c_void);
+        unsafe { PostMessageW(Some(hwnd), WM_JFN_COMMAND, WPARAM(0), LPARAM(0)) }
+            .map_err(WindowCommandError::Wake)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WindowCommandError {
+    #[error(transparent)]
+    NotCreated(#[from] NoHostWindow),
+    #[error("the window thread has ended")]
+    Ended,
+    #[error("window command wake: {0}")]
+    Wake(#[source] windows::core::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WindowThreadError {
+    #[error("fullscreen {on}: {source}")]
+    Fullscreen {
+        on: bool,
+        #[source]
+        source: windows::core::Error,
+    },
+    #[error("cursor {shape:?}: {source}")]
+    Cursor {
+        shape: CursorShape,
+        #[source]
+        source: windows::core::Error,
+    },
+    #[error("caption color: {0}")]
+    CaptionColor(#[source] windows::core::Error),
+    #[error("context menu: {0}")]
+    Menu(#[from] MenuTrackError),
+    #[error("window sample: {0}")]
+    Sample(#[from] WindowStateError),
+    #[error("window rect at the new DPI: {0}")]
+    DpiRect(#[source] windows::core::Error),
+    #[error("mouse leave tracking: {0}")]
+    MouseTracking(#[source] windows::core::Error),
+    #[error("pointer: {0}")]
+    Pointer(#[from] PointerError),
+    #[error("the window did not take the keyboard focus")]
+    Focus,
+    #[error("window destruction: {0}")]
+    Destroy(#[source] windows::core::Error),
+    #[error("message loop: {0}")]
+    MessageLoop(#[source] windows::core::Error),
+    #[error("window class release: {0}")]
+    ClassRelease(#[source] windows::core::Error),
+    #[error("every sender of window commands is gone")]
+    CommandsClosed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,20 +158,35 @@ pub(crate) struct HostWindow {
     /// Seeded by `AppCreatedWindow::seed_boot_geometry`, taken by [`Self::create`].
     boot: Mutex<Option<BootGeometry>>,
     live: OnceLock<Live>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<Result<(), WindowThreadError>>>>,
+    caption: Mutex<Option<tokio::task::JoinHandle<Result<(), WindowCommandError>>>>,
     notifier: Mutex<Option<tokio::task::JoinHandle<()>>>,
     next_menu: AtomicU64,
+    pub(crate) renderer: Renderer,
+    /// `Some` from the media session's start until its stop.
+    pub(crate) sink: Mutex<Option<RunningSink>>,
+    playback: CoordinatorHandle,
+    router: Arc<Router>,
 }
 
 impl HostWindow {
-    pub(crate) fn new() -> HostWindow {
+    pub(crate) fn new(playback: CoordinatorHandle, router: Arc<Router>) -> HostWindow {
         HostWindow {
+            renderer: Renderer::new(playback.shutdown().clone()),
+            sink: Mutex::new(None),
+            playback,
+            router,
             boot: Mutex::new(None),
             live: OnceLock::new(),
             thread: Mutex::new(None),
+            caption: Mutex::new(None),
             notifier: Mutex::new(None),
             next_menu: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) const fn playback(&self) -> &CoordinatorHandle {
+        &self.playback
     }
 
     pub(crate) fn seed(&self, g: &BootGeometry) {
@@ -115,9 +201,13 @@ impl HostWindow {
         let (ready_tx, ready_rx) = oneshot::channel();
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (state_tx, state_rx) = watch::channel(None);
+        let router = Arc::clone(&self.router);
+        let playback = self.playback.clone();
         let thread = std::thread::Builder::new()
             .name("jfn-window".into())
-            .spawn(move || run_window_thread(&boot, ready_tx, command_rx, state_tx))
+            .spawn(move || {
+                run_window_thread(&boot, router, playback, ready_tx, command_rx, state_tx)
+            })
             .map_err(|e| PlatformInitError::backend("Windows window thread spawn", e))?;
         *self.thread.lock() = Some(thread);
         let hwnd = ready_rx
@@ -143,18 +233,42 @@ impl HostWindow {
         self.live.get().map(|live| live.hwnd as i64)
     }
 
-    /// Queues `command` for the window thread and wakes it. A command the
-    /// thread can no longer take comes back in the error.
-    pub(crate) fn post(&self, command: Command) -> Result<(), Command> {
-        let Some(live) = self.live.get() else {
-            return Err(command);
-        };
-        live.commands.send(command).map_err(|e| e.0)?;
-        let hwnd = HWND(live.hwnd as *mut std::ffi::c_void);
-        if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_JFN_COMMAND, WPARAM(0), LPARAM(0)) } {
-            tracing::error!(target: "platform", "window command wake: {e}");
+    pub(crate) fn post(&self, command: Command) -> Result<(), WindowCommandError> {
+        self.live.get().ok_or(NoHostWindow)?.post(command)
+    }
+
+    pub(crate) fn follow_theme_color(
+        &self,
+        rt: &tokio::runtime::Handle,
+        mut theme_color: watch::Receiver<Rgb>,
+    ) -> Result<(), NoHostWindow> {
+        let live = self.live.get().ok_or(NoHostWindow)?.clone();
+        theme_color.mark_changed();
+        let shutdown = self.playback.shutdown().clone();
+        let task = rt.spawn(async move {
+            while theme_color.changed().await.is_ok() {
+                let color = *theme_color.borrow_and_update();
+                live.post(Command::SetCaptionColor(color))
+                    .inspect_err(|_| shutdown.request())?;
+            }
+            Ok(())
+        });
+        if let Some(previous) = self.caption.lock().replace(task) {
+            previous.abort();
         }
         Ok(())
+    }
+
+    pub(crate) async fn stop_caption(&self) -> Result<(), DetachError> {
+        let Some(task) = self.caption.lock().take() else {
+            return Ok(());
+        };
+        task.abort();
+        match task.await {
+            Ok(ended) => ended.map_err(|e| DetachError::new("Windows caption color", e)),
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(e) => Err(DetachError::new("Windows caption color", e)),
+        }
     }
 
     pub(crate) fn next_menu_handle(&self) -> MenuHandle {
@@ -178,19 +292,20 @@ impl HostWindow {
     pub(crate) fn scale(&self) -> Result<Scale, WindowStateError> {
         match self.sample() {
             Ok(sample) => Ok(sample.state.extent.scale()),
-            Err(WindowStateError::NoWindow) => Ok(crate::platform::win_display_scale()),
+            Err(WindowStateError::NoWindow) => crate::platform::win_display_scale(),
             Err(e) => Err(e),
         }
     }
 
-    /// Spawns the task on `rt` that turns each published window change into
-    /// `notify_window_changed`, starting with the value current now.
+    /// Spawns the task on `rt` that notifies the playback's window-change
+    /// subscribers of each published window change, starting with the value current now.
     pub(crate) fn start_notifier(&self, rt: &tokio::runtime::Handle) -> Result<(), NoHostWindow> {
         let mut changes = self.live.get().ok_or(NoHostWindow)?.state.clone();
         changes.mark_changed();
+        let subscribers = self.playback.window_changes().clone();
         let task = rt.spawn(async move {
             while changes.changed().await.is_ok() {
-                notify_window_changed();
+                subscribers.notify();
             }
         });
         if let Some(previous) = self.notifier.lock().replace(task) {
@@ -208,15 +323,21 @@ impl HostWindow {
     /// Destroys the window and joins its thread. Runs after mpv has
     /// terminated, so no VO child remains inside it.
     pub(crate) fn destroy(&self) -> Result<(), HostReleaseError> {
-        if self.post(Command::Destroy).is_err() {
-            tracing::debug!(target: "platform", "no window to destroy");
+        match self.post(Command::Destroy) {
+            Ok(()) | Err(WindowCommandError::NotCreated(_) | WindowCommandError::Ended) => {}
+            Err(e @ WindowCommandError::Wake(_)) => {
+                return Err(HostReleaseError::new("Windows window destruction", e));
+            }
         }
         let Some(thread) = self.thread.lock().take() else {
             return Ok(());
         };
-        thread.join().map_err(|_| {
-            HostReleaseError::new("Windows window thread join", "the window thread panicked")
-        })
+        thread
+            .join()
+            .map_err(|_| {
+                HostReleaseError::new("Windows window thread join", "the window thread panicked")
+            })?
+            .map_err(|e| HostReleaseError::new("Windows window thread", e))
     }
 }
 
@@ -224,6 +345,8 @@ impl HostWindow {
 /// through `GWLP_USERDATA`; every field is borrowed only briefly, because a
 /// menu's tracking loop re-enters the WndProc.
 pub(crate) struct WindowThreadState {
+    pub(crate) router: Arc<Router>,
+    pub(crate) playback: CoordinatorHandle,
     pub(crate) pointer: RefCell<PointerFocus>,
     pub(crate) cursor: Cell<CursorShape>,
     /// Whether a `TrackMouseEvent(TME_LEAVE)` request is outstanding.
@@ -237,6 +360,12 @@ pub(crate) struct WindowThreadState {
 }
 
 impl WindowThreadState {
+    pub(crate) fn fail(&self, error: WindowThreadError) {
+        self.playback
+            .shutdown()
+            .fail(PlatformError::new("Windows host window", error));
+    }
+
     /// The extent last published; `NoWindow` before the first sample.
     pub(crate) fn extent(&self) -> Result<WindowExtent, WindowStateError> {
         self.published
@@ -247,63 +376,66 @@ impl WindowThreadState {
     }
 
     /// The published extent's scale, the system scale before the first sample.
-    pub(crate) fn scale(&self) -> Scale {
-        self.extent()
-            .map_or_else(|_| crate::platform::win_display_scale(), |e| e.scale())
-    }
-
-    fn publish(&self, hwnd: HWND) {
-        match crate::window::sample(hwnd) {
-            Ok(Some(sample)) => {
-                let extent = sample.state.extent;
-                let previous = self.published.send_replace(Some(sample));
-                if previous.is_none_or(|p| p.state.extent != extent) {
-                    crate::window::log_sample(hwnd, extent);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::error!(
-                target: "platform",
-                "window sample: {e}; the published window state stands"
-            ),
+    pub(crate) fn scale(&self) -> Result<Scale, WindowStateError> {
+        match self.extent() {
+            Ok(extent) => Ok(extent.scale()),
+            Err(WindowStateError::NoWindow) => crate::platform::win_display_scale(),
+            Err(e) => Err(e),
         }
     }
 
-    fn drain(&self, hwnd: HWND) {
+    fn publish(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
+        if let Some(sample) = crate::window::sample(hwnd)? {
+            let extent = sample.state.extent;
+            let previous = self.published.send_replace(Some(sample));
+            if previous.is_none_or(|p| p.state.extent != extent) {
+                crate::window::log_sample(hwnd, extent)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drain(&self, hwnd: HWND) -> Result<(), WindowThreadError> {
         loop {
             let next = self.commands.borrow_mut().try_recv();
-            let Ok(command) = next else {
-                return;
-            };
-            match command {
-                Command::SetFullscreen(on) => {
-                    if crate::window::is_fullscreen(hwnd) != on
-                        && let Err(e) = self.set_fullscreen(hwnd, on)
-                    {
-                        tracing::error!(target: "platform", "fullscreen {on}: {e}");
-                    }
-                }
-                Command::ToggleFullscreen => {
-                    let on = !crate::window::is_fullscreen(hwnd);
-                    if let Err(e) = self.set_fullscreen(hwnd, on) {
-                        tracing::error!(target: "platform", "fullscreen {on}: {e}");
-                    }
-                }
-                Command::SetCursor(shape) => {
-                    self.cursor.set(shape);
-                    crate::input::set_cursor(shape);
-                }
-                Command::OpenMenu { handle, pending } => {
-                    crate::menu::open(self, hwnd, handle, pending);
-                }
-                Command::EndMenu(handle) => crate::menu::end(self, Some(handle)),
-                Command::ShutdownMenus => crate::menu::end(self, None),
-                Command::Destroy => {
-                    if let Err(e) = unsafe { DestroyWindow(hwnd) } {
-                        tracing::error!(target: "platform", "DestroyWindow: {e}");
-                    }
-                }
+            match next {
+                Ok(command) => self.execute(hwnd, command)?,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(WindowThreadError::CommandsClosed),
             }
+        }
+    }
+
+    fn execute(&self, hwnd: HWND, command: Command) -> Result<(), WindowThreadError> {
+        match command {
+            Command::SetFullscreen(on) => {
+                if crate::window::is_fullscreen(hwnd) == on {
+                    return Ok(());
+                }
+                self.set_fullscreen(hwnd, on)
+                    .map_err(|source| WindowThreadError::Fullscreen { on, source })
+            }
+            Command::ToggleFullscreen => {
+                let on = !crate::window::is_fullscreen(hwnd);
+                self.set_fullscreen(hwnd, on)
+                    .map_err(|source| WindowThreadError::Fullscreen { on, source })
+            }
+            Command::SetCursor(shape) => {
+                self.cursor.set(shape);
+                crate::input::set_cursor(shape)
+                    .map_err(|source| WindowThreadError::Cursor { shape, source })
+            }
+            Command::SetCaptionColor(color) => {
+                set_caption_color(hwnd, color).map_err(WindowThreadError::CaptionColor)
+            }
+            Command::OpenMenu { handle, pending } => {
+                Ok(crate::menu::open(self, hwnd, handle, pending)?)
+            }
+            Command::EndMenu(ended) => Ok(crate::menu::end(self, ended)?),
+            Command::Destroy => unsafe { DestroyWindow(hwnd) }.map_err(|e| {
+                unsafe { PostQuitMessage(0) };
+                WindowThreadError::Destroy(e)
+            }),
         }
     }
 
@@ -334,7 +466,7 @@ impl WindowThreadState {
             }
             self.placement.set(Some(placement));
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-            let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame) };
+            set_style(hwnd, style & !frame)?;
             let m = Monitor::of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?
                 .monitor_rect();
             return unsafe {
@@ -350,11 +482,31 @@ impl WindowThreadState {
             };
         }
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style | frame) };
+        set_style(hwnd, style | frame)?;
         let Some(placement) = self.placement.take() else {
             return Ok(());
         };
         unsafe { SetWindowPlacement(hwnd, &placement) }
+    }
+}
+
+fn set_style(hwnd: HWND, style: isize) -> windows::core::Result<()> {
+    if unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
+fn set_caption_color(hwnd: HWND, color: Rgb) -> windows::core::Result<()> {
+    let [_, r, g, b] = color.packed().to_be_bytes();
+    let colorref = COLORREF(u32::from_be_bytes([0, b, g, r]));
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&colorref).cast(),
+            size_of::<COLORREF>() as u32,
+        )
     }
 }
 
@@ -457,11 +609,15 @@ fn create_window(
 /// then runs the message loop until `WM_DESTROY` posts `WM_QUIT`.
 fn run_window_thread(
     boot: &BootGeometry,
+    router: Arc<Router>,
+    playback: CoordinatorHandle,
     ready: oneshot::Sender<Result<isize, PlatformInitError>>,
     commands: mpsc::UnboundedReceiver<Command>,
     published: watch::Sender<Option<Sample>>,
-) {
+) -> Result<(), WindowThreadError> {
     let state = Box::new(WindowThreadState {
+        router,
+        playback,
         pointer: RefCell::new(PointerFocus::new()),
         cursor: Cell::new(CursorShape::Pointer),
         leave_tracked: Cell::new(false),
@@ -474,8 +630,13 @@ fn run_window_thread(
     let hwnd = match create_window(boot, &state) {
         Ok(hwnd) => hwnd,
         Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
+            if let Err(Err(e)) = ready.send(Err(e)) {
+                state
+                    .playback
+                    .shutdown()
+                    .fail(PlatformError::new("Windows host window", e));
+            }
+            return Ok(());
         }
     };
     let show = if boot.maximized() {
@@ -484,32 +645,44 @@ fn run_window_thread(
         SW_SHOWNORMAL
     };
     let _ = unsafe { ShowWindow(hwnd, show) };
-    state.publish(hwnd);
+    if let Err(e) = state.publish(hwnd) {
+        state.fail(e);
+    }
     if ready.send(Ok(hwnd.0 as isize)).is_err() {
-        let _ = unsafe { DestroyWindow(hwnd) };
+        unsafe { DestroyWindow(hwnd) }.map_err(WindowThreadError::Destroy)?;
     }
 
     let mut m = MSG::default();
-    while unsafe { GetMessageW(&mut m, None, 0, 0).0 } > 0 {
-        unsafe {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
+    loop {
+        match unsafe { GetMessageW(&mut m, None, 0, 0) }.0 {
+            GET_MESSAGE_QUIT => break,
+            GET_MESSAGE_FAILED => {
+                state.fail(WindowThreadError::MessageLoop(
+                    windows::core::Error::from_thread(),
+                ));
+                break;
+            }
+            _ => unsafe {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            },
         }
     }
-    if let Ok(hinst) = unsafe { GetModuleHandleW(None) } {
-        let _ = unsafe { UnregisterClassW(CLASS_NAME, Some(hinst.into())) };
-    }
-    drop(state);
+    unsafe { GetModuleHandleW(None) }
+        .and_then(|hinst| unsafe { UnregisterClassW(CLASS_NAME, Some(hinst.into())) })
+        .map_err(WindowThreadError::ClassRelease)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => {
-            let create = lp.0 as *const CREATESTRUCTW;
-            if let Some(create) = unsafe { create.as_ref() } {
-                let _ = unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize)
-                };
+            let Some(create) = (unsafe { (lp.0 as *const CREATESTRUCTW).as_ref() }) else {
+                return CREATION_REFUSED;
+            };
+            let state = create.lpCreateParams as isize;
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state) };
+            if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != state {
+                return CREATION_REFUSED;
             }
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
         }
@@ -524,11 +697,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     match msg {
         WM_JFN_COMMAND => {
-            state.drain(hwnd);
+            if let Err(e) = state.drain(hwnd) {
+                state.fail(e);
+            }
             return PROCESSED;
         }
         WM_CLOSE => {
-            jfn_shutdown_initiate();
+            state.playback.shutdown().request();
             return PROCESSED;
         }
         WM_DESTROY => {
@@ -537,20 +712,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
             if !state.minimized.replace(true) {
-                jfn_playback::lifecycle::jfn_lifecycle_set_visible(false);
+                state
+                    .playback
+                    .lifecycle()
+                    .report(LifecycleEvent::Visible(false));
             }
             return PROCESSED;
         }
         WM_SIZE => {
             let restored = state.minimized.replace(false);
-            state.publish(hwnd);
+            if let Err(e) = state.publish(hwnd) {
+                state.fail(e);
+            }
             if restored {
-                jfn_playback::lifecycle::jfn_lifecycle_set_visible(true);
+                state
+                    .playback
+                    .lifecycle()
+                    .report(LifecycleEvent::Visible(true));
             }
             return PROCESSED;
         }
         WM_MOVE | WM_STYLECHANGED => {
-            state.publish(hwnd);
+            if let Err(e) = state.publish(hwnd) {
+                state.fail(e);
+            }
             return PROCESSED;
         }
         WM_DPICHANGED => {
@@ -567,9 +752,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     )
                 }
             {
-                tracing::error!(target: "platform", "WM_DPICHANGED SetWindowPos: {e}");
+                state.fail(WindowThreadError::DpiRect(e));
             }
-            state.publish(hwnd);
+            if let Err(e) = state.publish(hwnd) {
+                state.fail(e);
+            }
             return PROCESSED;
         }
         _ => {}

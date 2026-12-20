@@ -9,7 +9,7 @@ publish.workspace = true
 name = "jfn_color"
 
 [dependencies]
-parking_lot.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

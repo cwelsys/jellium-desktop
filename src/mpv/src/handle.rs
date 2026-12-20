@@ -8,17 +8,27 @@ use crate::command::Command;
 use crate::error::{Error, Result, check};
 use crate::event::Event;
 use crate::log::LogLevel;
-use crate::node::Node;
+use crate::node::{DecodeError, Node, text_from_raw};
 use crate::property::{Flag, Format};
 use crate::sys;
 use parking_lot::Mutex;
-use std::ffi::CString;
+use std::ffi::{CString, NulError};
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::os::raw::{c_char, c_void};
 use std::ptr;
 
 /// Type alias for the user-supplied wakeup callback. libmpv invokes this
 /// on an arbitrary thread when new events are queued.
 pub type WakeupCallback = Box<dyn Fn() + Send + Sync + 'static>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Mpv(#[from] Error),
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+}
 
 /// Safe owner of an `mpv_handle`.
 ///
@@ -170,8 +180,8 @@ impl Handle {
     /// before returning.
     ///
     /// # Errors
-    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property read.
-    pub fn get_property_node(&self, name: &str) -> Result<Node> {
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, the libmpv error for the property read, or a tree that has no owned Rust form.
+    pub fn get_property_node(&self, name: &str) -> std::result::Result<Node, ReadError> {
         let n = CString::new(name)
             .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let mut raw: sys::mpv_node = unsafe { std::mem::zeroed() };
@@ -185,23 +195,47 @@ impl Handle {
         })?;
         let owned = unsafe { Node::from_raw(&raw const raw) };
         unsafe { sys::mpv_free_node_contents(&raw mut raw) };
-        Ok(owned)
+        Ok(owned?)
     }
 
     /// # Errors
-    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte; `MPV_ERROR_PROPERTY_UNAVAILABLE` when libmpv returns no string.
-    pub fn get_property_string(&self, name: &str) -> Result<String> {
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte; `MPV_ERROR_PROPERTY_UNAVAILABLE` when libmpv returns no string; a string that is not UTF-8.
+    pub fn get_property_string(&self, name: &str) -> std::result::Result<String, ReadError> {
         let n = CString::new(name)
             .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
         let p = unsafe { sys::mpv_get_property_string(self.raw, n.as_ptr()) };
         if p.is_null() {
-            return Err(Error::new(sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE));
+            return Err(Error::new(sys::mpv_error::MPV_ERROR_PROPERTY_UNAVAILABLE).into());
         }
-        let s = unsafe { std::ffi::CStr::from_ptr(p) }
-            .to_string_lossy()
-            .into_owned();
+        let s = unsafe { text_from_raw(p) };
         unsafe { sys::mpv_free(p.cast::<c_void>()) };
-        Ok(s)
+        Ok(s.map_err(DecodeError::from)?)
+    }
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for the property write.
+    pub fn set_property_flag(&self, name: &str, value: bool) -> Result<()> {
+        let mut v: i32 = i32::from(value);
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe {
+            sys::mpv_set_property(
+                self.raw,
+                n.as_ptr(),
+                Flag::MPV_FORMAT,
+                (&raw mut v).cast::<c_void>(),
+            )
+        })
+    }
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` or `value` contains a NUL byte, or the libmpv error for the property write.
+    pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        let v = CString::new(value)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe { sys::mpv_set_property_string(self.raw, n.as_ptr(), v.as_ptr()) })
     }
 
     // -----------------------------------------------------------------
@@ -268,6 +302,19 @@ impl Handle {
         })
     }
 
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for queueing the read.
+    pub fn request_property(
+        &self,
+        reply: u64,
+        name: &str,
+        format: sys::mpv_format::Type,
+    ) -> Result<()> {
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe { sys::mpv_get_property_async(self.raw, reply, n.as_ptr(), format) })
+    }
+
     // -----------------------------------------------------------------
     // Property observation
     // -----------------------------------------------------------------
@@ -314,13 +361,36 @@ impl Handle {
     }
 
     // -----------------------------------------------------------------
+    // Hooks
+    // -----------------------------------------------------------------
+
+    /// # Errors
+    /// `MPV_ERROR_INVALID_PARAMETER` when `name` contains a NUL byte, or the libmpv error for registering the hook.
+    pub fn hook_add(&self, reply: u64, name: &str, priority: i32) -> Result<()> {
+        let n = CString::new(name)
+            .map_err(|_| Error::new(sys::mpv_error::MPV_ERROR_INVALID_PARAMETER))?;
+        check(unsafe { sys::mpv_hook_add(self.raw, reply, n.as_ptr(), priority) })
+    }
+
+    /// Let mpv go on past the hook an [`Event::Hook`] announced.
+    ///
+    /// # Errors
+    /// The libmpv error for continuing the hook.
+    pub fn hook_continue(&self, hook: u64) -> Result<()> {
+        check(unsafe { sys::mpv_hook_continue(self.raw, hook) })
+    }
+
+    // -----------------------------------------------------------------
     // Events
     // -----------------------------------------------------------------
 
     /// Block (or wait up to `timeout` seconds; negative = forever) for the
     /// next event. Returns owned `Event`; the underlying `mpv_event`
     /// pointer is consumed before this returns.
-    pub fn wait_event(&self, timeout: f64) -> Event {
+    ///
+    /// # Errors
+    /// Fails when the event has no owned Rust form.
+    pub fn wait_event(&self, timeout: f64) -> std::result::Result<Event, DecodeError> {
         let raw = unsafe { sys::mpv_wait_event(self.raw, timeout) };
         unsafe { Event::from_raw(raw) }
     }
@@ -367,5 +437,43 @@ impl Drop for Handle {
             unsafe { sys::mpv_terminate_destroy(self.raw) };
             self.raw = ptr::null_mut();
         }
+    }
+}
+
+pub struct WeakClient(ManuallyDrop<Handle>);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("client name: {0}")]
+    Name(#[from] NulError),
+    #[error("mpv created no client named {0}")]
+    NotCreated(String),
+}
+
+impl Handle {
+    pub(crate) fn weak_client(&self, name: &str) -> std::result::Result<WeakClient, ClientError> {
+        let c_name = CString::new(name)?;
+        let raw = unsafe { sys::mpv_create_weak_client(self.raw, c_name.as_ptr()) };
+        if raw.is_null() {
+            return Err(ClientError::NotCreated(name.to_owned()));
+        }
+        Ok(WeakClient(ManuallyDrop::new(Self {
+            raw,
+            wakeup: Mutex::new(None),
+        })))
+    }
+}
+
+impl Deref for WeakClient {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.0
+    }
+}
+
+impl Drop for WeakClient {
+    fn drop(&mut self) {
+        unsafe { sys::mpv_destroy(self.0.raw) };
     }
 }

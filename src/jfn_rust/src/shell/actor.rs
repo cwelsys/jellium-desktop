@@ -4,6 +4,8 @@
 //! `IDCompositionVisual` / `wl_surface` behind it. Everything else in the
 //! process talks to the overlay by posting [`Input`].
 
+use std::convert::Infallible;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,25 +17,24 @@ use iced_runtime::user_interface::{self, UserInterface};
 use iced_widget::Widget as _;
 use jfn_gpu_paint::{Acquired, Presented};
 use jfn_platform_abi::{
-    ExtentError, FrameSource, LogicalSize, SurfaceHandle, Visibility, WindowBasis, WindowExtent,
-    WindowPoint, WindowStateError,
+    ExtentError, FrameSource, LogicalSize, PlatformError, PlatformLease, SurfaceHandle, Visibility,
+    WindowBasis, WindowExtent, WindowPoint, WindowState, WindowStateError,
 };
+use jfn_playback::Shutdown;
 
 use crate::shell::controls::{self, Direction};
 use crate::shell::field::Act;
 use crate::shell::fields::{Apply, Fields};
 
 use crate::shell::chrome::Titlebar;
+use crate::shell::lang::{self, Strings};
 use crate::shell::modal::{Identity, Stack, Transition};
 use crate::shell::paint::Painter;
 use crate::shell::state::{self, ChromeInputs};
-use crate::shell::theme::Theme;
+use crate::shell::theme::{self, Theme};
+use crate::theme_color::ConnectScreen;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
-
-/// How long the actor waits for a surface target before giving up: the
-/// backend creates the window on its own thread, moments after `alloc_surface`.
-const TARGET_WAIT: Duration = Duration::from_secs(5);
 
 pub enum Input {
     Event(Event),
@@ -75,10 +76,6 @@ pub enum Reader {
     /// it names.
     Field(Id),
 }
-
-/// Bound on the render thread's shutdown drain; a wedged present must not hold
-/// the process open.
-pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// When the next redraw is due, folded from every source.
 ///
@@ -126,56 +123,108 @@ impl Deadline {
     }
 }
 
-/// The actor's channel, built before its thread exists. Work posted into it
-/// waits in the queue the thread takes at spawn rather than being dropped.
-pub struct Channel {
-    pub(crate) input_tx: UnboundedSender<Input>,
-    input_rx: parking_lot::Mutex<Option<UnboundedReceiver<Input>>>,
-    pub(crate) transition_tx: UnboundedSender<Transition>,
-    transition_rx: parking_lot::Mutex<Option<UnboundedReceiver<Transition>>>,
-    pub(crate) web_overlay_tx: UnboundedSender<jfn_cef::WebOverlay>,
-    web_overlay_rx: parking_lot::Mutex<Option<UnboundedReceiver<jfn_cef::WebOverlay>>>,
-    pub(crate) web_event_tx: UnboundedSender<jfn_cef::WebEvent>,
-    web_event_rx: parking_lot::Mutex<Option<UnboundedReceiver<jfn_cef::WebEvent>>>,
-    pub(crate) window_tx: watch::Sender<Option<jfn_platform_abi::WindowState>>,
-    pub(crate) chrome_background_tx: watch::Sender<Option<iced_core::Color>>,
-    pub(crate) frame_requested: Arc<Notify>,
+#[derive(Clone)]
+pub struct ShellHandle {
+    shutdown: Shutdown,
+    input_tx: UnboundedSender<Input>,
+    transition_tx: UnboundedSender<Transition>,
+    web_overlay_tx: UnboundedSender<jfn_cef::WebOverlay>,
+    web_event_tx: UnboundedSender<jfn_cef::WebEvent>,
+    window_tx: watch::Sender<Option<WindowState>>,
+    frame_requested: Arc<Notify>,
 }
 
-impl Default for Channel {
-    fn default() -> Self {
-        Self::new()
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the shell render thread has ended")]
+pub struct RenderThreadEnded;
+
+impl ShellHandle {
+    pub fn open_about(&self) {
+        self.deliver(&self.transition_tx, Transition::OpenAbout);
     }
-}
 
-impl Channel {
-    #[must_use]
-    pub fn new() -> Self {
-        let (input_tx, input_rx) = unbounded_channel();
-        let (transition_tx, transition_rx) = unbounded_channel();
-        let (web_overlay_tx, web_overlay_rx) = unbounded_channel();
-        let (web_event_tx, web_event_rx) = unbounded_channel();
-        Self {
-            input_tx,
-            input_rx: parking_lot::Mutex::new(Some(input_rx)),
-            transition_tx,
-            transition_rx: parking_lot::Mutex::new(Some(transition_rx)),
-            web_overlay_tx,
-            web_overlay_rx: parking_lot::Mutex::new(Some(web_overlay_rx)),
-            web_event_tx,
-            web_event_rx: parking_lot::Mutex::new(Some(web_event_rx)),
-            window_tx: watch::Sender::new(None),
-            chrome_background_tx: watch::Sender::new(None),
-            frame_requested: Arc::new(Notify::new()),
+    pub fn open_client_settings(&self) {
+        self.deliver(&self.transition_tx, Transition::OpenClientSettings);
+    }
+
+    pub fn web_started(&self, overlay: jfn_cef::WebOverlay) {
+        self.deliver(&self.web_overlay_tx, overlay);
+    }
+
+    pub fn web_event(&self, event: jfn_cef::WebEvent) {
+        self.deliver(&self.web_event_tx, event);
+    }
+
+    pub(crate) fn post(&self, input: Input) {
+        self.deliver(&self.input_tx, input);
+    }
+
+    pub(crate) fn frame_requested(&self) -> Arc<Notify> {
+        Arc::clone(&self.frame_requested)
+    }
+
+    pub(crate) fn window(&self) -> watch::Sender<Option<WindowState>> {
+        self.window_tx.clone()
+    }
+
+    fn deliver<T>(&self, requests: &UnboundedSender<T>, request: T) {
+        if requests.send(request).is_err() && !self.shutdown.is_requested() {
+            self.shutdown.fail(PlatformError::new(
+                "shell overlay request",
+                RenderThreadEnded,
+            ));
         }
     }
 }
 
+/// The actor's channel, built before its thread exists. Work posted into it
+/// waits in the queue the thread takes at spawn rather than being dropped.
+pub struct Channel {
+    shell: ShellHandle,
+    input_rx: UnboundedReceiver<Input>,
+    transition_rx: UnboundedReceiver<Transition>,
+    web_overlay_rx: UnboundedReceiver<jfn_cef::WebOverlay>,
+    web_event_rx: UnboundedReceiver<jfn_cef::WebEvent>,
+    window_rx: watch::Receiver<Option<WindowState>>,
+}
+
+impl Channel {
+    #[must_use]
+    pub fn new(shutdown: Shutdown) -> Self {
+        let (input_tx, input_rx) = unbounded_channel();
+        let (transition_tx, transition_rx) = unbounded_channel();
+        let (web_overlay_tx, web_overlay_rx) = unbounded_channel();
+        let (web_event_tx, web_event_rx) = unbounded_channel();
+        let (window_tx, window_rx) = watch::channel(None);
+        Self {
+            shell: ShellHandle {
+                shutdown,
+                input_tx,
+                transition_tx,
+                web_overlay_tx,
+                web_event_tx,
+                window_tx,
+                frame_requested: Arc::new(Notify::new()),
+            },
+            input_rx,
+            transition_rx,
+            web_overlay_rx,
+            web_event_rx,
+            window_rx,
+        }
+    }
+
+    #[must_use]
+    pub fn handle(&self) -> ShellHandle {
+        self.shell.clone()
+    }
+}
+
 pub struct Actor {
-    shutdown_tx: oneshot::Sender<()>,
+    stop: oneshot::Sender<Infallible>,
     thread: JoinHandle<()>,
     /// Closes when the render thread's closure has ended, by return or unwind.
-    exited: oneshot::Receiver<()>,
+    exited: oneshot::Receiver<Infallible>,
 }
 
 impl Actor {
@@ -201,7 +250,7 @@ impl Actor {
     /// caret across a window resize and across an Escape the editor consumed as
     /// an unfocus.
     ///
-    /// The thread calls [`crate::shell::wait_fonts_ready`] before its first draw and
+    /// The thread waits for [`crate::shell::Fonts::ready`] before its first draw and
     /// never again.
     ///
     /// # Errors
@@ -210,14 +259,13 @@ impl Actor {
     /// cannot be created.
     pub fn spawn(
         surface: SurfaceHandle,
-        channel: &'static Channel,
+        channel: Channel,
         gpu: Arc<jfn_gpu_paint::Surfaces>,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-        actions: crate::shell::ApplicationActions,
-        platform: jfn_platform_abi::PlatformLease,
+        application: crate::shell::Application,
+        platform: PlatformLease,
         on_ready: oneshot::Sender<Result<(), LoopStartError>>,
     ) -> Result<Self, crate::shell::StartError> {
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
@@ -227,63 +275,48 @@ impl Actor {
             .spawn(move || {
                 // Dropped last, after the lease and the runtime.
                 let _exit = exit;
-                let _platform = platform;
+                let platform = platform;
                 let runtime = runtime;
-                runtime.block_on(run(
-                    surface,
-                    &gpu,
-                    channel,
-                    shutdown_rx,
-                    metadata,
-                    actions,
-                    on_ready,
-                ));
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    runtime.block_on(run(
+                        surface,
+                        &gpu,
+                        channel,
+                        stopped,
+                        application,
+                        &platform,
+                        on_ready,
+                    ));
+                }));
+                if let Err(panic) = ran {
+                    platform.failed(PlatformError::new("shell overlay", RenderThreadPanicked));
+                    resume_unwind(panic);
+                }
             })?;
         Ok(Self {
-            shutdown_tx,
+            stop,
             thread,
             exited,
         })
     }
 
     /// Requests shutdown and confirms termination, including TLS destructors.
-    pub async fn join(self) -> JoinOutcome {
-        let _delivery = self.shutdown_tx.send(());
-        join_bounded(self.thread, self.exited, SHUTDOWN_TIMEOUT).await
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderThreadPanicked`] when the render thread unwound.
+    pub async fn join(self) -> Result<(), RenderThreadPanicked> {
+        drop(self.stop);
+        match self.exited.await {
+            Ok(never) => match never {},
+            Err(_closed) => self.thread.join().map_err(|_panic| RenderThreadPanicked),
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use = "unconfirmed termination must retain native dependencies"]
-pub enum JoinOutcome {
-    Terminated,
-    Panicked,
-    TimedOut,
-    JoinerUnavailable,
-}
-impl JoinOutcome {
-    #[must_use]
-    pub const fn terminated(self) -> bool {
-        matches!(self, Self::Terminated | Self::Panicked)
-    }
-}
-
-/// `exited` resolves, by value or by closing, once the thread's closure has
-/// ended; the join that follows only covers the thread's own epilogue.
-async fn join_bounded(
-    thread: JoinHandle<()>,
-    exited: oneshot::Receiver<()>,
-    timeout: Duration,
-) -> JoinOutcome {
-    if tokio::time::timeout(timeout, exited).await.is_err() {
-        return JoinOutcome::TimedOut;
-    }
-    if thread.join().is_ok() {
-        JoinOutcome::Terminated
-    } else {
-        JoinOutcome::Panicked
-    }
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the shell render thread panicked")]
+pub struct RenderThreadPanicked;
 
 /// A key ignored by the focused widget that the modal layer handles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -333,6 +366,9 @@ enum Message {
 }
 
 pub struct Model {
+    platform: PlatformLease,
+    shutdown: Shutdown,
+    strings: Strings,
     connection: crate::connection::Connection,
     stack: Stack,
     screen: crate::connection::Screen,
@@ -359,9 +395,27 @@ impl Model {
         iced_widget::space::horizontal().boxed()
     }
 
+    fn advance(&mut self, now: Instant) {
+        self.transition(Transition::Tick(now));
+        // Derive the modal view from the actor-owned connection.
+        self.screen = self.connection.screen();
+        self.stack.reconcile(&self.screen);
+        self.theme.backdrop = self.backdrop();
+    }
+
     fn transition(&mut self, transition: Transition) {
         self.stack.update(transition, &mut self.connection);
-        self.connection.flush_requests();
+        self.flush_connection();
+    }
+
+    fn flush_connection(&mut self) {
+        match self.connection.flush_requests() {
+            Ok(()) => {}
+            Err(jfn_cef::WebOperationError::Stopped) if self.shutdown.is_requested() => {}
+            Err(error) => self
+                .platform
+                .failed(PlatformError::new("web connection operation", error)),
+        }
     }
 
     fn update(&mut self, message: Message) {
@@ -515,21 +569,34 @@ struct Updated {
     redraw: Deadline,
 }
 
+impl Updated {
+    fn settled(&self, model: &Model) -> bool {
+        self.messages.is_empty()
+            && !self
+                .ignored
+                .iter()
+                .any(|event| ignored_key(model, event).is_some())
+            && !self.outdated
+    }
+}
+
 /// The render loop's state between passes.
 struct Loop {
     actions: crate::shell::ApplicationActions,
     surface: SurfaceHandle,
-    input_tx: UnboundedSender<Input>,
+    shell: ShellHandle,
+    router: Arc<jfn_input::Router>,
     input_rx: UnboundedReceiver<Input>,
     transition_rx: UnboundedReceiver<Transition>,
     web_overlay_rx: UnboundedReceiver<jfn_cef::WebOverlay>,
     web_event_rx: UnboundedReceiver<jfn_cef::WebEvent>,
-    window_rx: watch::Receiver<Option<jfn_platform_abi::WindowState>>,
+    window_rx: watch::Receiver<Option<WindowState>>,
     chrome_rx: watch::Receiver<ChromeInputs>,
-    chrome_background_rx: watch::Receiver<Option<iced_core::Color>>,
-    frame_requested: Arc<Notify>,
+    theme_color: watch::Receiver<jfn_color::Rgb>,
+    connect_screen: watch::Sender<ConnectScreen>,
     painter: Painter,
     model: Model,
+    settings: jfn_config::CurrentSettings,
     events: Vec<Event>,
     cursor: Cursor,
     waker: shell::Waker,
@@ -547,6 +614,7 @@ struct Loop {
     /// The primary selection this process last published, so an unchanged
     /// selection does not re-take the selection every pass.
     last_primary: Option<(Id, u64)>,
+    fonts: crate::shell::Fonts,
     /// The first draw waits for the bundled font; every later one does not.
     drew_nothing_yet: bool,
     hidden_since_present: bool,
@@ -557,55 +625,43 @@ struct Loop {
 async fn run(
     surface: SurfaceHandle,
     gpu: &Arc<jfn_gpu_paint::Surfaces>,
-    channel: &'static Channel,
-    mut shutdown_rx: oneshot::Receiver<()>,
-    metadata: crate::shell::metadata::ApplicationMetadata,
-    actions: crate::shell::ApplicationActions,
+    channel: Channel,
+    mut stopped: oneshot::Receiver<Infallible>,
+    application: crate::shell::Application,
+    platform: &PlatformLease,
     on_ready: oneshot::Sender<Result<(), LoopStartError>>,
 ) {
-    let target = match wait_for_target(surface, &channel.frame_requested, &mut shutdown_rx).await {
-        Ok(target) => target,
-        Err(error) => {
-            crate::shell::publish_no_overlay();
-            drop(on_ready.send(Err(LoopStartError::NoTarget(error))));
-            return;
-        }
+    let target = tokio::select! {
+        biased;
+        _ = &mut stopped => return,
+        target = window_target(platform, surface, &channel.shell.frame_requested) => target,
     };
-    let mut state = match Loop::start(surface, gpu, channel, target, metadata, actions).await {
-        Ok(state) => state,
-        Err(error) => {
-            drop(on_ready.send(Err(error)));
-            crate::shell::publish_no_overlay();
-            return;
+    let router = Arc::clone(&application.router);
+    match Loop::start(surface, gpu, channel, target, application, platform).await {
+        Ok(mut state) => {
+            if on_ready.send(Ok(())).is_err() {
+                return;
+            }
+            state.immediate = true;
+            state.run(stopped).await;
         }
-    };
-    drop(on_ready.send(Ok(())));
-    state.immediate = true;
-    state.run(shutdown_rx).await;
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum TargetWaitError {
-    #[error("platform unavailable")]
-    NoPlatform,
-    #[error("startup canceled by shutdown")]
-    Shutdown,
-    #[error("no window target for the overlay surface before the deadline")]
-    Timeout,
+        Err(error) => {
+            crate::shell::publish_no_overlay(platform, &router);
+            if let Err(Err(unobserved)) = on_ready.send(Err(error)) {
+                platform.failed(PlatformError::new("shell renderer", unobserved));
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoopStartError {
-    #[error("window target: {0}")]
-    NoTarget(#[source] TargetWaitError),
-    #[error("platform unavailable")]
-    NoPlatform,
-    #[error("shell receiver has already been claimed")]
-    ReceiverUnavailable,
     #[error("window extent: {0}")]
     Extent(#[from] ExtentError),
     #[error("window state: {0}")]
     WindowState(#[source] WindowStateError),
+    #[error("system locale: {0}")]
+    Locale(#[source] std::env::VarError),
     #[error("swapchain creation failed: {0}")]
     Painter(#[source] jfn_gpu_paint::SurfaceLost),
 }
@@ -615,83 +671,97 @@ impl Loop {
     async fn start(
         surface: SurfaceHandle,
         gpu: &Arc<jfn_gpu_paint::Surfaces>,
-        channel: &'static Channel,
+        channel: Channel,
         target: jfn_gpu_paint::WindowTarget,
-        metadata: crate::shell::metadata::ApplicationMetadata,
-        actions: crate::shell::ApplicationActions,
+        application: crate::shell::Application,
+        platform: &PlatformLease,
     ) -> Result<Self, LoopStartError> {
-        let input_rx = channel
-            .input_rx
-            .lock()
-            .take()
-            .ok_or(LoopStartError::ReceiverUnavailable)?;
-        let transition_rx = channel
-            .transition_rx
-            .lock()
-            .take()
-            .ok_or(LoopStartError::ReceiverUnavailable)?;
-        let web_overlay_rx = channel
-            .web_overlay_rx
-            .lock()
-            .take()
-            .ok_or(LoopStartError::ReceiverUnavailable)?;
-        let web_event_rx = channel
-            .web_event_rx
-            .lock()
-            .take()
-            .ok_or(LoopStartError::ReceiverUnavailable)?;
-        let window_rx = channel.window_tx.subscribe();
-        let chrome_rx = crate::shell::chrome::subscribe();
-        let chrome_background_rx = channel.chrome_background_tx.subscribe();
-        let (extent, web_top, basis) = initial_window()?;
+        let crate::shell::Application {
+            metadata,
+            actions,
+            mut theme_color,
+            connect_screen,
+            mut chrome,
+            router,
+            window_changes: _,
+            settings,
+            directories,
+            fonts,
+            close,
+            tray,
+        } = application;
+        let Channel {
+            shell,
+            input_rx,
+            transition_rx,
+            web_overlay_rx,
+            web_event_rx,
+            window_rx,
+        } = channel;
+        let chrome_background = theme::from_rgb(*theme_color.borrow_and_update());
+        let locale = lang::system_locale().map_err(LoopStartError::Locale)?;
+        let strings = lang::strings_for(&locale);
+        let (extent, web_top, basis) = initial_window(platform)?;
         let wake = {
-            let frame_requested = Arc::clone(&channel.frame_requested);
+            let frame_requested = shell.frame_requested();
             Arc::new(move || {
                 frame_requested.notify_one();
             }) as Arc<dyn Fn() + Send + Sync>
         };
         let painter = Painter::new(gpu, target, extent, Arc::clone(&wake))
             .map_err(LoopStartError::Painter)?;
-        let connection = crate::connection::Connection::new(jfn_config::server_url());
+        let server_url = settings.read(|settings| settings.server_url().to_owned());
+        let connection = crate::connection::Connection::new(server_url, settings.clone());
         let model = Model {
-            stack: Stack::empty(metadata, crate::shell::settings::Settings::new),
+            platform: platform.clone(),
+            shutdown: shell.shutdown.clone(),
+            stack: Stack::empty(
+                metadata,
+                platform.clone(),
+                strings,
+                gpu.refresh().clone(),
+                settings.clone(),
+                directories,
+                tray,
+            ),
+            strings,
             screen: connection.screen(),
             connection,
-            titlebar: Titlebar::new(),
-            inputs: crate::shell::chrome::inputs(),
+            titlebar: Titlebar::new(platform.clone(), close),
+            inputs: *chrome.borrow_and_update(),
             web_top,
             basis,
             theme: Theme {
-                chrome_background: crate::shell::theme::chrome_background(),
-                palette: crate::shell::theme::Palette::current(),
+                chrome_background,
+                palette: theme::Palette::current(&settings),
                 ..Theme::default()
             },
         };
-        crate::shell::theme::publish_menu_palette();
-        let waker = shell::Waker::new({
-            let wake = Arc::clone(&wake);
-            move || wake()
-        });
-        publish(&model);
+        theme::publish_menu_palette(&settings);
+        let waker = shell::Waker::new(move || wake());
+        publish(&router, &model);
         apply_visibility(surface, &model).await;
+        let redraw = Redraw(shell.frame_requested());
         Ok(Self {
             actions,
             surface,
-            input_tx: channel.input_tx.clone(),
+            shell,
+            router,
             input_rx,
             transition_rx,
             web_overlay_rx,
             web_event_rx,
             window_rx,
-            chrome_rx,
-            chrome_background_rx,
-            frame_requested: Arc::clone(&channel.frame_requested),
+            chrome_rx: chrome,
+            theme_color,
+            connect_screen,
             painter,
             model,
+            settings,
             events: Vec::new(),
             cursor: Cursor::Unavailable,
             waker,
-            redraw: Redraw(Arc::clone(&channel.frame_requested)),
+            redraw,
             current: extent,
             focus: FocusMemory::default(),
             pending: Deadline::none(),
@@ -699,12 +769,13 @@ impl Loop {
             queued: Vec::new(),
             deferred: Vec::new(),
             last_primary: None,
+            fonts,
             drew_nothing_yet: true,
             hidden_since_present: false,
         })
     }
 
-    async fn run(mut self, mut shutdown_rx: oneshot::Receiver<()>) {
+    async fn run(mut self, mut stopped: oneshot::Receiver<Infallible>) {
         loop {
             let mut deadline = if self.immediate {
                 Deadline::at(Instant::now())
@@ -722,29 +793,36 @@ impl Loop {
                 };
                 tokio::select! {
                     biased;
-                    _ = &mut shutdown_rx => return,
+                    _ = &mut stopped => return,
                     Some(input) = self.input_rx.recv() => self.absorb(input),
                     Some(transition) = self.transition_rx.recv() => {
                         self.model.transition(transition);
                     }
                     Some(overlay) = self.web_overlay_rx.recv() => {
                         self.model.connection.attach(overlay);
+                        self.model.flush_connection();
                     }
                     Some(event) = self.web_event_rx.recv() => {
                         let connection = &mut self.model.connection;
                         match event {
                             jfn_cef::WebEvent::ProbeFinished { cycle, base } => match base {
-                                Some(base) => connection.probe_resolved(cycle, base),
+                                Some(base) => {
+                                    if let Err(error) = connection.probe_resolved(cycle, base) {
+                                        self.model
+                                            .platform
+                                            .failed(PlatformError::new("server setting", error));
+                                    }
+                                }
                                 None => connection.probe_failed(cycle),
                             },
                             jfn_cef::WebEvent::NavigationFailed(navigation) => {
                                 connection.navigation_failed(navigation);
                             }
                             jfn_cef::WebEvent::FramePresented(presented) => {
-                                connection.frame_presented(presented);
+                                connection.frame_presented(presented, &self.connect_screen);
                             }
                         }
-                        connection.flush_requests();
+                        self.model.flush_connection();
                     }
                     Ok(()) = self.window_rx.changed() => {
                         let window = *self.window_rx.borrow_and_update();
@@ -760,13 +838,11 @@ impl Loop {
                     Ok(()) = self.chrome_rx.changed() => {
                         self.model.inputs = *self.chrome_rx.borrow_and_update();
                     }
-                    Ok(()) = self.chrome_background_rx.changed() => {
-                        let color = *self.chrome_background_rx.borrow_and_update();
-                        if let Some(color) = color {
-                            self.model.theme.chrome_background = color;
-                        }
+                    Ok(()) = self.theme_color.changed() => {
+                        let color = *self.theme_color.borrow_and_update();
+                        self.model.theme.chrome_background = theme::from_rgb(color);
                     }
-                    () = self.frame_requested.notified() => {}
+                    () = self.shell.frame_requested.notified() => {}
                     () = due => break,
                 }
                 deadline = Deadline::at(Instant::now());
@@ -814,18 +890,14 @@ impl Loop {
     /// either draw the settled result or fold the changes back into the model
     /// for an immediate next pass.
     async fn pass(&mut self) {
-        self.model.transition(Transition::Tick(Instant::now()));
-        // Derive the modal view from the actor-owned connection.
-        self.model.screen = self.model.connection.screen();
-        self.model.stack.reconcile(&self.model.screen);
+        self.model.advance(Instant::now());
         self.pending = self.pending.merge(
             self.model
                 .connection
                 .deadline()
                 .map_or_else(Deadline::none, Deadline::at),
         );
-        self.model.theme.backdrop = self.model.backdrop();
-        self.model.theme.palette = crate::shell::theme::Palette::current();
+        self.model.theme.palette = theme::Palette::current(&self.settings);
         let plan = self.focus.plan(&mut self.model);
 
         let this = &mut *self;
@@ -847,8 +919,8 @@ impl Loop {
             model,
             &mut this.deferred,
             &mut this.queued,
-            &this.input_tx,
-            this.actions,
+            &this.shell,
+            &this.actions,
         );
         let retained_settings = retained_settings(&mut ui, painter, model);
 
@@ -858,32 +930,36 @@ impl Loop {
             &mut this.events,
             this.cursor,
             &this.waker,
-            &this.input_tx,
+            &this.shell,
+            &model.platform,
         );
         this.pending = this.pending.merge(updated.redraw);
-        publish_settled(&mut ui, painter.renderer(), &mut this.last_primary);
-        crate::shell::router_sink::set_interaction(updated.interaction);
+        publish_settled(
+            &mut ui,
+            painter.renderer(),
+            &mut this.last_primary,
+            &model.platform,
+            &this.router,
+        );
+        crate::shell::router_sink::set_interaction(&this.router, updated.interaction);
 
         // Asked while the widget tree still borrows the model, because applying
         // any of it has to wait until the tree is gone.
-        let settled = updated.messages.is_empty()
-            && !updated
-                .ignored
-                .iter()
-                .any(|event| ignored_key(model, event).is_some())
-            && !updated.outdated;
+        let settled = updated.settled(model);
 
         if settled {
             if this.drew_nothing_yet {
                 this.drew_nothing_yet = false;
                 // The fontdb scan is paid on the warm-up thread, not here, and
                 // no paragraph caches against a fallback family.
-                if let Err(error) = crate::shell::wait_fonts_ready().await {
-                    tracing::error!("shell cannot paint: {error}");
+                if let Err(error) = this.fonts.ready().await {
+                    model
+                        .platform
+                        .failed(PlatformError::new("shell overlay text", error));
                     return;
                 }
             }
-            if let Painted::Deferred(retry_at) = paint(
+            match paint(
                 painter,
                 this.surface,
                 &mut ui,
@@ -894,7 +970,16 @@ impl Loop {
             )
             .await
             {
-                this.pending = this.pending.merge(Deadline::at(retry_at));
+                Ok(Painted::Deferred(retry_at)) => {
+                    this.pending = this.pending.merge(Deadline::at(retry_at));
+                }
+                Ok(Painted::Shown(_) | Painted::Hidden | Painted::Requested) => {}
+                Err(error) => {
+                    model
+                        .platform
+                        .failed(PlatformError::new("shell overlay frame", error));
+                    return;
+                }
             }
         }
         painter.retain(ui);
@@ -904,22 +989,26 @@ impl Loop {
             overlay.retain_settings_state(focus, offset);
         }
         if settled {
-            publish(&this.model);
+            publish(&this.router, &this.model);
             return;
         }
 
-        this.model.apply_message_batch(updated.messages);
+        this.fold(updated).await;
+    }
+
+    async fn fold(&mut self, updated: Updated) {
+        self.model.apply_message_batch(updated.messages);
         for event in &updated.ignored {
-            match ignored_key(&this.model, event) {
-                Some(IgnoredKey::Escape) => this.model.transition(Transition::Escape),
-                Some(IgnoredKey::Focus(direction)) => this.focus.pending_move = Some(direction),
+            match ignored_key(&self.model, event) {
+                Some(IgnoredKey::Escape) => self.model.transition(Transition::Escape),
+                Some(IgnoredKey::Focus(direction)) => self.focus.pending_move = Some(direction),
                 None => {}
             }
         }
-        this.immediate = true;
-        publish(&this.model);
-        if apply_visibility(this.surface, &this.model).await == Visibility::Hidden {
-            this.hidden_since_present = true;
+        self.immediate = true;
+        publish(&self.router, &self.model);
+        if apply_visibility(self.surface, &self.model).await == Visibility::Hidden {
+            self.hidden_since_present = true;
         }
     }
 }
@@ -932,8 +1021,8 @@ fn resolve_deferred(
     model: &Model,
     deferred: &mut Vec<Deferred>,
     queued: &mut Vec<Apply>,
-    input_tx: &UnboundedSender<Input>,
-    actions: crate::shell::ApplicationActions,
+    shell: &ShellHandle,
+    actions: &crate::shell::ApplicationActions,
 ) {
     let fields = Fields::collect(ui, painter.renderer());
     let mut menu_anchor = None;
@@ -947,6 +1036,7 @@ fn resolve_deferred(
                     queued,
                     model.stack.identity() == Some(Identity::SettingsOverlay),
                     actions,
+                    &model.platform,
                 );
                 menu_anchor = menu_anchor.or(raised);
             }
@@ -959,29 +1049,36 @@ fn resolve_deferred(
             }
             Deferred::PrimaryPaste(p) => {
                 if let Some(field) = fields.at(point(p)) {
-                    read_primary(input_tx.clone(), Reader::Field(field.id.clone()));
+                    read_primary(
+                        &model.platform,
+                        shell.clone(),
+                        Reader::Field(field.id.clone()),
+                    );
                 }
             }
             Deferred::Edit(target, command) => {
-                queue_edit(&fields, &target, command, queued, input_tx);
+                queue_edit(&fields, &target, command, queued, shell, &model.platform);
             }
         }
     }
     for text in apply_queued(ui, painter.renderer(), queued) {
-        if let Some(lease) = jfn_platform_abi::try_lease() {
-            lease.platform().clipboard_write_text(&text);
+        if let Err(error) = model.platform.platform().clipboard_write_text(&text) {
+            model.platform.failed(error);
         }
     }
     if let Some(anchor) = menu_anchor {
         let raised = Fields::collect(ui, painter.renderer());
         if let Some(field) = raised.at(point(anchor)) {
             report_menu(
+                &model.platform,
                 "edit menu",
                 crate::shell::menu::open_edit(
+                    &model.platform,
+                    shell.clone(),
                     field,
                     anchor,
                     model.basis,
-                    crate::shell::lang::strings(),
+                    &model.strings,
                 ),
             );
         }
@@ -1017,7 +1114,8 @@ fn update_ui(
     events: &mut Vec<Event>,
     cursor: Cursor,
     waker: &shell::Waker,
-    input_tx: &UnboundedSender<Input>,
+    shell: &ShellHandle,
+    platform: &PlatformLease,
 ) -> Updated {
     events.push(Event::Window(
         window::Event::RedrawRequested(Instant::now()),
@@ -1059,12 +1157,12 @@ fn update_ui(
     };
     if let user_interface::State::Updated { clipboard, .. } = &state {
         if let Some(clipboard::Content::Text(text)) = &clipboard.write
-            && let Some(lease) = jfn_platform_abi::try_lease()
+            && let Err(error) = platform.platform().clipboard_write_text(text)
         {
-            lease.platform().clipboard_write_text(text);
+            platform.failed(error);
         }
         if clipboard.reads.contains(&clipboard::Kind::Text) {
-            read_clipboard(input_tx.clone(), Reader::Iced);
+            read_clipboard(platform, shell.clone(), Reader::Iced);
         }
     }
     Updated {
@@ -1113,16 +1211,16 @@ async fn paint(
     cursor: Cursor,
     redraw: &Redraw,
     hidden_since_present: &mut bool,
-) -> Painted {
+) -> Result<Painted, jfn_gpu_paint::SurfaceLost> {
     let visibility = apply_visibility(surface, model).await;
     if visibility == Visibility::Hidden {
         *hidden_since_present = true;
     } else if std::mem::take(hidden_since_present) {
         painter.recreate_swapchain();
     }
-    match visibility {
+    Ok(match visibility {
         Visibility::Hidden => Painted::Hidden,
-        Visibility::Shown => match painter.acquire() {
+        Visibility::Shown => match painter.acquire()? {
             Acquired::Deferred(deferred) => deferred.retry_at().map_or_else(
                 || {
                     redraw.request_frame();
@@ -1142,7 +1240,7 @@ async fn paint(
                 Painted::Shown(painter.present(frame))
             }
         },
-    }
+    })
 }
 
 /// A request that needs a widget tree to resolve against, held until the pass
@@ -1192,7 +1290,8 @@ fn queue_edit(
     target: &Target,
     command: jfn_input::EditCommand,
     queued: &mut Vec<Apply>,
-    tx: &UnboundedSender<Input>,
+    shell: &ShellHandle,
+    platform: &PlatformLease,
 ) {
     use jfn_input::EditCommand as E;
     let field = match target {
@@ -1210,7 +1309,7 @@ fn queue_edit(
         E::Copy => Act::Copy,
         E::SelectAll => Act::SelectAll,
         E::Paste => {
-            read_clipboard(tx.clone(), Reader::Field(id));
+            read_clipboard(platform, shell.clone(), Reader::Field(id));
             return;
         }
     };
@@ -1219,37 +1318,36 @@ fn queue_edit(
 
 /// Requests the OS clipboard's text; the reply arrives as
 /// [`Input::SelectionText`].
-fn read_clipboard(tx: UnboundedSender<Input>, reader: Reader) {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return;
-    };
-    lease
+fn read_clipboard(platform: &PlatformLease, shell: ShellHandle, reader: Reader) {
+    let requested = platform
         .platform()
         .clipboard_read_text_async(Box::new(move |text| {
-            drop(tx.send(Input::SelectionText {
+            shell.post(Input::SelectionText {
                 reader,
                 text: text.map(str::to_owned),
-            }));
+            });
         }));
+    if let Err(error) = requested {
+        platform.failed(error);
+    }
 }
 
 /// Requests the primary selection's text, replying `None` on a backend that
 /// serves none.
-fn read_primary(tx: UnboundedSender<Input>, reader: Reader) {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
+fn read_primary(platform: &PlatformLease, shell: ShellHandle, reader: Reader) {
+    let Some(primary) = platform.platform().primary_selection() else {
+        shell.post(Input::SelectionText { reader, text: None });
         return;
     };
-    let plat = lease.platform();
-    let Some(primary) = plat.primary_selection() else {
-        drop(tx.send(Input::SelectionText { reader, text: None }));
-        return;
-    };
-    primary.read_text_async(Box::new(move |text| {
-        drop(tx.send(Input::SelectionText {
+    let requested = primary.read_text_async(Box::new(move |text| {
+        shell.post(Input::SelectionText {
             reader,
             text: text.map(str::to_owned),
-        }));
+        });
     }));
+    if let Err(error) = requested {
+        platform.failed(error);
+    }
 }
 
 /// Writes the focused field's selection to the primary selection whenever the
@@ -1261,18 +1359,16 @@ fn publish_settled(
     ui: &mut Ui<'_>,
     renderer: &iced_wgpu::Renderer,
     last_primary: &mut Option<(Id, u64)>,
+    platform: &PlatformLease,
+    router: &jfn_input::Router,
 ) {
     let fields = Fields::collect(ui, renderer);
-    publish_primary(&fields, last_primary);
-    jfn_input::publish_field_edit(fields.focused().map(|field| field.edit));
+    publish_primary(&fields, last_primary, platform);
+    router.publish_field_edit(fields.focused().map(|field| field.edit));
 }
 
-fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return;
-    };
-    let plat = lease.platform();
-    let Some(primary) = plat.primary_selection() else {
+fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>, platform: &PlatformLease) {
+    let Some(primary) = platform.platform().primary_selection() else {
         return;
     };
     let Some(field) = fields.focused() else {
@@ -1286,7 +1382,9 @@ fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
     let Some(text) = &field.selection else {
         return;
     };
-    primary.write_text(text);
+    if let Err(error) = primary.write_text(text) {
+        platform.failed(error);
+    }
 }
 
 /// The menu a right press raises: the edit menu over a shell field, with the
@@ -1296,10 +1394,14 @@ fn publish_primary(fields: &Fields, last: &mut Option<(Id, u64)>) {
 /// The field takes focus on Windows and macOS whether or not the press landed
 /// inside its selection, so the keys typed after the menu closes reach it and
 /// macOS's own Edit menu resolves [`Target::Focused`] to it.
-fn report_menu(menu: &str, opened: Result<(), jfn_platform_abi::MenuOpenError>) {
+fn report_menu(
+    platform: &PlatformLease,
+    menu: &'static str,
+    opened: Result<(), jfn_platform_abi::MenuOpenError>,
+) {
     match opened {
         Ok(()) | Err(jfn_platform_abi::MenuOpenError::NothingSelectable) => {}
-        Err(e) => tracing::error!("{menu}: {e}"),
+        Err(error) => platform.failed(PlatformError::new(menu, error)),
     }
 }
 
@@ -1309,15 +1411,19 @@ fn raise_menu(
     basis: WindowBasis,
     queued: &mut Vec<Apply>,
     restricted: bool,
-    actions: crate::shell::ApplicationActions,
+    actions: &crate::shell::ApplicationActions,
+    platform: &PlatformLease,
 ) -> Option<WindowPoint> {
     let at = point(p);
     let Some(field) = fields.at(at) else {
-        report_menu("app menu", (actions.open_menu)(p, basis, restricted));
+        report_menu(
+            platform,
+            "app menu",
+            (actions.open_menu)(p, basis, restricted),
+        );
         return None;
     };
-    let lease = jfn_platform_abi::try_lease()?;
-    let backend = lease.platform().display();
+    let backend = platform.platform().display();
     let caret = crate::shell::fields::press_caret(backend, field, at);
     if crate::shell::fields::press_focuses(backend) {
         queued.push(Apply::focus(field.id.clone(), caret));
@@ -1327,8 +1433,8 @@ fn raise_menu(
     Some(p)
 }
 
-fn publish(model: &Model) {
-    jfn_input::publish_shell_state(crate::shell::state::shell_state(
+fn publish(router: &jfn_input::Router, model: &Model) {
+    router.publish_shell_state(crate::shell::state::shell_state(
         model.inputs,
         model.stack.occupied(),
     ));
@@ -1338,23 +1444,20 @@ fn publish(model: &Model) {
 /// carrying it has landed. The surface's own backend holds the value; the model
 /// holds only what it asked for.
 async fn apply_visibility(surface: SurfaceHandle, model: &Model) -> Visibility {
-    let Some(lease) = jfn_platform_abi::try_lease() else {
-        return Visibility::Hidden;
-    };
-    lease
+    model
+        .platform
         .platform()
         .set_surface_visibility(surface, model.visibility())
         .acknowledged()
         .await
 }
 
-async fn wait_for_target(
+async fn window_target(
+    platform: &PlatformLease,
     surface: SurfaceHandle,
     frame_requested: &Arc<Notify>,
-    shutdown_rx: &mut oneshot::Receiver<()>,
-) -> Result<jfn_gpu_paint::WindowTarget, TargetWaitError> {
-    let lease = jfn_platform_abi::try_lease().ok_or(TargetWaitError::NoPlatform)?;
-    let plat = lease.platform();
+) -> jfn_gpu_paint::WindowTarget {
+    let plat = platform.platform();
     let ready = Arc::clone(frame_requested);
     plat.on_surface_target_ready(
         surface,
@@ -1362,41 +1465,18 @@ async fn wait_for_target(
             ready.notify_one();
         }),
     );
-    await_target(
-        frame_requested,
-        shutdown_rx,
-        Instant::now() + TARGET_WAIT,
-        || plat.surface_window_target(surface),
-    )
-    .await
-}
-
-async fn await_target<T>(
-    frame_requested: &Notify,
-    shutdown_rx: &mut oneshot::Receiver<()>,
-    deadline: Instant,
-    mut query: impl FnMut() -> Option<T>,
-) -> Result<T, TargetWaitError> {
     loop {
-        if let Some(target) = query() {
-            return Ok(target);
+        if let Some(target) = plat.surface_window_target(surface) {
+            return target;
         }
-        if Instant::now() >= deadline {
-            return Err(TargetWaitError::Timeout);
-        }
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        tokio::select! {
-            biased;
-            _ = &mut *shutdown_rx => return Err(TargetWaitError::Shutdown),
-            () = frame_requested.notified() => {}
-            () = tokio::time::sleep(timeout) => return Err(TargetWaitError::Timeout),
-        }
+        frame_requested.notified().await;
     }
 }
 
-fn initial_window() -> Result<(WindowExtent, std::ffi::c_int, WindowBasis), LoopStartError> {
-    let lease = jfn_platform_abi::try_lease().ok_or(LoopStartError::NoPlatform)?;
-    let plat = lease.platform();
+fn initial_window(
+    platform: &PlatformLease,
+) -> Result<(WindowExtent, std::ffi::c_int, WindowBasis), LoopStartError> {
+    let plat = platform.platform();
     match plat.window_owner().source().window_state() {
         Ok(window) => Ok((window.extent, window.web_top, window.basis)),
         Err(WindowStateError::NoWindow | WindowStateError::WebOffsetUnstated) => {
@@ -1419,15 +1499,18 @@ pub(crate) const fn point(p: WindowPoint) -> Point {
 
 #[cfg(test)]
 mod tests {
-    fn reporting(
-        body: impl FnOnce() + Send + 'static,
-    ) -> (std::thread::JoinHandle<()>, super::oneshot::Receiver<()>) {
+    fn reporting(body: impl FnOnce() + Send + 'static) -> super::Actor {
+        let (stop, _stopped) = super::oneshot::channel();
         let (exit, exited) = super::oneshot::channel();
         let thread = std::thread::spawn(move || {
             let _exit = exit;
             body();
         });
-        (thread, exited)
+        super::Actor {
+            stop,
+            thread,
+            exited,
+        }
     }
 
     fn private_runtime() -> tokio::runtime::Runtime {
@@ -1438,85 +1521,114 @@ mod tests {
     }
 
     #[test]
-    fn bounded_join_observes_exit_and_panic() {
+    fn join_observes_exit_and_panic() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (thread, exited) = reporting(|| {});
+        assert_eq!(rt.block_on(reporting(|| {}).join()), Ok(()));
         assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
-            super::JoinOutcome::Terminated
-        );
-        let (thread, exited) = reporting(|| std::panic::resume_unwind(Box::new("test panic")));
-        assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::SHUTDOWN_TIMEOUT)),
-            super::JoinOutcome::Panicked
+            rt.block_on(reporting(|| std::panic::resume_unwind(Box::new("test panic"))).join()),
+            Err(super::RenderThreadPanicked)
         );
     }
 
     #[test]
-    fn bounded_join_does_not_wait_for_a_blocked_worker() {
+    fn join_waits_for_a_blocked_worker() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (tx, rx) = super::oneshot::channel::<()>();
-        let (thread, exited) = reporting(move || {
-            rx.blocking_recv().unwrap_or_default();
-        });
-        assert_eq!(
-            rt.block_on(super::join_bounded(thread, exited, super::Duration::ZERO)),
-            super::JoinOutcome::TimedOut
+        let mut joined = std::pin::pin!(
+            reporting(move || {
+                rx.blocking_recv().unwrap_or_default();
+            })
+            .join()
         );
-        // Release the worker after the bounded wait returns.
+        assert!(
+            joined
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
         drop(tx);
+        assert_eq!(rt.block_on(joined), Ok(()));
     }
 
     #[test]
     fn target_wait_observes_readiness() {
         let rt = private_runtime();
-        let frame_requested = super::Notify::new();
-        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        frame_requested.notify_one();
-        let mut queries = 0;
-        let target = rt.block_on(super::await_target(
-            &frame_requested,
-            &mut shutdown_rx,
-            super::Instant::now() + super::TARGET_WAIT,
-            || {
-                queries += 1;
-                (queries == 2).then_some(42)
-            },
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let target = rt.block_on(super::window_target(
+            &platform,
+            super::SurfaceHandle::from_id(1),
+            &Arc::new(super::Notify::new()),
         ));
-        assert_eq!(target, Ok(42));
+        assert!(matches!(
+            target,
+            jfn_gpu_paint::WindowTarget::Xcb { window: 42, .. }
+        ));
     }
 
     #[test]
-    fn target_wait_stops_on_shutdown_or_deadline() {
+    fn target_wait_stops_on_shutdown() {
         let rt = private_runtime();
-        let frame_requested = super::Notify::new();
-        let (shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        shutdown_tx.send(()).unwrap();
-        assert_eq!(
-            rt.block_on(super::await_target(
-                &frame_requested,
-                &mut shutdown_rx,
-                super::Instant::now() + super::TARGET_WAIT,
-                || None::<()>
-            )),
-            Err(super::TargetWaitError::Shutdown)
+        let gpu = crate::fake_platform::gpu();
+        let platform = crate::fake_platform::lease(Arc::clone(&gpu));
+        let shutdown = Shutdown::new().0;
+        let window_changes = jfn_platform_abi::WindowChanges::default();
+        let (lifecycle, _events) = unbounded_channel();
+        let playback = jfn_playback::PlaybackCoordinator::new(
+            jfn_platform_abi::LivePlatform::preparing(),
+            jfn_playback::lifecycle::Lifecycle::new(lifecycle, shutdown.clone()),
+            shutdown.clone(),
+            window_changes.clone(),
         );
-        let (_shutdown_tx, mut shutdown_rx) = super::oneshot::channel::<()>();
-        frame_requested.notify_one();
-        assert_eq!(
-            rt.block_on(super::await_target(
-                &frame_requested,
-                &mut shutdown_rx,
-                super::Instant::now(),
-                || None::<()>
+        let (_theme_color, theme_color) = watch::channel(jfn_color::Rgb::from_packed(0));
+        let (_chrome, chrome) = watch::channel(ChromeInputs::default());
+        let warmup = crate::shell::FontWarmup::start().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
+        let application = crate::shell::Application {
+            metadata: crate::shell::metadata::ApplicationMetadata::testing(),
+            actions: crate::shell::ApplicationActions {
+                open_menu: Arc::new(|_, _, _| Ok(())),
+            },
+            theme_color,
+            connect_screen: watch::Sender::new(crate::theme_color::ConnectScreen::Showing),
+            chrome,
+            router: Arc::new(jfn_input::Router::new(
+                jfn_platform_abi::LivePlatform::preparing(),
+                playback.handle(),
             )),
-            Err(super::TargetWaitError::Timeout)
-        );
+            window_changes,
+            settings: writer.current(),
+            directories,
+            fonts: warmup.fonts(),
+            close: WindowClose::new(shutdown.clone()).0,
+            tray: watch::channel(false).1,
+        };
+        let (stop, stopped) = super::oneshot::channel();
+        let (on_ready, mut ready) = super::oneshot::channel();
+        drop(stop);
+        rt.block_on(super::run(
+            super::SurfaceHandle::from_id(1),
+            &gpu,
+            Channel::new(shutdown),
+            stopped,
+            application,
+            &platform,
+            on_ready,
+        ));
+        assert!(matches!(
+            ready.try_recv(),
+            Err(super::oneshot::error::TryRecvError::Closed)
+        ));
+        warmup.join().unwrap();
     }
 
     use super::*;
     use iced_core::keyboard::key::{NativeCode, Physical};
     use iced_core::keyboard::{Location, Modifiers};
+    use jfn_playback::shutdown::WindowClose;
 
     fn key(name: iced_core::keyboard::key::Named, modifiers: Modifiers) -> Event {
         let key = iced_core::keyboard::Key::Named(name);
@@ -1595,11 +1707,20 @@ mod tests {
             ))
         ));
 
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::new().0,
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
+            titlebar: Titlebar::new(platform, WindowClose::new(Shutdown::new().0).0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1670,11 +1791,20 @@ mod tests {
             ))
         ));
 
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::new().0,
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
+            titlebar: Titlebar::new(platform, WindowClose::new(Shutdown::new().0).0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1698,11 +1828,20 @@ mod tests {
 
     #[test]
     fn about_selection_retains_pre_event_settings_focus_and_scroll() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let mut model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::new().0,
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
+            titlebar: Titlebar::new(platform, WindowClose::new(Shutdown::new().0).0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,
@@ -1790,11 +1929,20 @@ mod tests {
 
     #[test]
     fn tab_directions_are_forward_and_backward_in_settings() {
+        let platform = crate::fake_platform::lease(crate::fake_platform::gpu());
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         let model = Model {
-            stack: Stack::testing_settings(),
+            platform: platform.clone(),
+            shutdown: Shutdown::new().0,
+            strings: crate::shell::lang::strings_for("en"),
+            stack: Stack::testing_settings(platform.clone()),
             screen: crate::connection::Screen::Gone,
-            connection: crate::connection::Connection::new(String::new()),
-            titlebar: Titlebar::new(),
+            connection: crate::connection::Connection::new(String::new(), writer.current()),
+            titlebar: Titlebar::new(platform, WindowClose::new(Shutdown::new().0).0),
             inputs: ChromeInputs::default(),
             web_top: 0,
             basis: WindowBasis::FIXED,

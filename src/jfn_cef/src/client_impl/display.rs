@@ -1,12 +1,17 @@
 use crate::cef_object::CefObject;
 use cef::*;
 use std::os::raw::c_int;
+use std::sync::Arc;
 
+use crate::cef_bool::{CefBool, Handling};
+use crate::client::Inner;
 use crate::client_impl::os_ffi::CursorHandle;
+use jfn_platform_abi::PlatformError;
 use jfn_platform_abi::cursor::CursorShape;
 
 #[derive(Clone)]
 pub struct JfnDisplayHandlerBuilder {
+    pub(super) inner: Arc<Inner>,
     pub(super) cef: CefObject<cef::sys::_cef_display_handler_t, Self>,
 }
 
@@ -24,8 +29,13 @@ impl cef::rc::Rc for JfnDisplayHandlerBuilder {
 
 impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
     fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: c_int) {
-        if let Some(p) = crate::platform_ops::ops() {
-            p.set_fullscreen(fullscreen != 0);
+        if let Err(error) = self
+            .inner
+            .surface()
+            .platform()
+            .set_fullscreen(CefBool::from(fullscreen) == CefBool::True)
+        {
+            self.inner.surface().platform().failed(error);
         }
     }
     fn on_cursor_change(
@@ -36,10 +46,24 @@ impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
         _custom_cursor_info: Option<&CursorInfo>,
     ) -> c_int {
         let t: sys::cef_cursor_type_t = type_.into();
-        if let Some(shape) = CursorShape::from_cef(t as i32) {
-            jfn_input::cursor::cursor_from_web(shape);
+        match (CursorShape::from_cef(t as i32), t) {
+            (Some(shape), _) => self.inner.input().cursor_from_web(shape),
+            // These are no fixed shape: the page's own bitmap, and the cursors of
+            // a drag. The cursor stays as it is.
+            (
+                None,
+                sys::cef_cursor_type_t::CT_CUSTOM
+                | sys::cef_cursor_type_t::CT_DND_NONE
+                | sys::cef_cursor_type_t::CT_DND_MOVE
+                | sys::cef_cursor_type_t::CT_DND_COPY
+                | sys::cef_cursor_type_t::CT_DND_LINK,
+            ) => {}
+            (None, unknown) => self.inner.surface().platform().failed(PlatformError::new(
+                "page cursor",
+                format!("CEF named an unknown cursor type {}", unknown as i32),
+            )),
         }
-        1
+        Handling::Handled.into()
     }
     fn on_console_message(
         &self,
@@ -50,10 +74,12 @@ impl cef::ImplDisplayHandler for JfnDisplayHandlerBuilder {
         line: c_int,
     ) -> c_int {
         let lvl: sys::cef_log_severity_t = level.into();
-        let msg = message.map_or_default(std::string::ToString::to_string);
-        let src = source.map_or_default(std::string::ToString::to_string);
-        crate::client::Inner::on_console_message(lvl as c_int, &msg, &src, line);
-        1
+        let text = |text: Option<&CefString>| {
+            text.and_then(CefString::as_slice)
+                .map_or_else(String::new, String::from_utf16_lossy)
+        };
+        Inner::on_console_message(lvl as c_int, &text(message), &text(source), line);
+        Handling::Handled.into()
     }
 
     fn get_raw(&self) -> *mut cef::sys::_cef_display_handler_t {

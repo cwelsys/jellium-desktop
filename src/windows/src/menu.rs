@@ -10,10 +10,13 @@ use std::ffi::{OsStr, c_int};
 use std::os::windows::ffi::OsStrExt;
 
 use jfn_platform_abi::{
-    MENU_DISMISSED, MenuHandle, MenuHideError, MenuHost, MenuItem, MenuOpenError, MenuRequest,
-    MenuSelection, MenuShutdownError, Unrepresentable, menu_has_selectable,
+    MenuHandle, MenuHideError, MenuHost, MenuItem, MenuItemId, MenuOpenError, MenuOutcome,
+    MenuRequest, MenuSelection, MenuShutdownError, Unrepresentable, WindowStateError,
+    menu_has_selectable,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, SetLastError, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EndMenu, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING,
@@ -24,7 +27,16 @@ use windows::core::PCWSTR;
 
 use crate::host_window::{Command, HostWindow, WindowThreadState};
 
+/// What `TrackPopupMenuEx` returns under `TPM_RETURNCMD` when no item was
+/// chosen, and when it failed; only the thread's last error tells them apart.
 const NO_COMMAND: c_int = 0;
+
+/// Which menu requests an end applies to.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum EndedMenu {
+    Request(MenuHandle),
+    Every,
+}
 
 /// A menu request on its way to, or parked on, the window thread.
 pub(crate) struct Pending {
@@ -58,11 +70,11 @@ impl MenuState {
 impl MenuHost for HostWindow {
     fn open(&self, req: MenuRequest) -> Result<MenuHandle, MenuOpenError> {
         if !menu_has_selectable(&req.items) {
-            req.on_selected.resolve(MENU_DISMISSED);
+            req.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::NothingSelectable);
         }
         if self.hwnd().is_err() {
-            req.on_selected.resolve(MENU_DISMISSED);
+            req.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(MenuOpenError::NoWindow);
         }
         let handle = self.next_menu_handle();
@@ -75,10 +87,6 @@ impl MenuHost for HostWindow {
         };
         match self.post(Command::OpenMenu { handle, pending }) {
             Ok(()) => Ok(handle),
-            Err(Command::OpenMenu { pending, .. }) => {
-                pending.on_selected.resolve(MENU_DISMISSED);
-                Err(MenuOpenError::Undeliverable)
-            }
             Err(_) => Err(MenuOpenError::Undeliverable),
         }
     }
@@ -87,7 +95,7 @@ impl MenuHost for HostWindow {
         if self.hwnd().is_err() {
             return Ok(());
         }
-        self.post(Command::EndMenu(handle))
+        self.post(Command::EndMenu(EndedMenu::Request(handle)))
             .map_err(|_| MenuHideError::Undeliverable)
     }
 
@@ -95,7 +103,7 @@ impl MenuHost for HostWindow {
         if self.hwnd().is_err() {
             return Ok(());
         }
-        self.post(Command::ShutdownMenus)
+        self.post(Command::EndMenu(EndedMenu::Every))
             .map_err(|_| MenuShutdownError::Undeliverable)
     }
 }
@@ -103,49 +111,47 @@ impl MenuHost for HostWindow {
 /// Window thread: makes `pending` the current request. While a menu is
 /// tracking, the request is parked and the tracked menu ended; the frame that
 /// is tracking picks the parked request up once its menu returns.
-pub(crate) fn open(window: &WindowThreadState, hwnd: HWND, handle: MenuHandle, pending: Pending) {
+pub(crate) fn open(
+    window: &WindowThreadState,
+    hwnd: HWND,
+    handle: MenuHandle,
+    pending: Pending,
+) -> Result<(), MenuTrackError> {
     let menu = &window.menu;
     menu.current.set(Some(handle));
     let displaced = menu.pending.borrow_mut().replace(pending);
     if let Some(prev) = displaced {
-        prev.on_selected.resolve(MENU_DISMISSED);
+        prev.on_selected.resolve(MenuOutcome::Dismissed);
     }
     if menu.tracking.get() {
-        if let Err(e) = unsafe { EndMenu() } {
-            tracing::error!(target: "platform", "context menu: EndMenu: {e}");
-        }
-        return;
+        return Ok(unsafe { EndMenu() }?);
     }
     loop {
         let next = menu.pending.borrow_mut().take();
         let Some(pending) = next else {
-            return;
+            return Ok(());
         };
-        if let Err(e) = track_pending(window, hwnd, pending) {
-            tracing::error!(target: "platform", "context menu: {e}");
-        }
+        track_pending(window, hwnd, pending)?;
     }
 }
 
-/// Window thread: dismisses the request `handle` names, or every request
-/// when `handle` is `None` (shutdown).
-pub(crate) fn end(window: &WindowThreadState, handle: Option<MenuHandle>) {
+/// Window thread: dismisses the requests `ended` names.
+pub(crate) fn end(window: &WindowThreadState, ended: EndedMenu) -> Result<(), MenuTrackError> {
     let menu = &window.menu;
-    if handle.is_some() && menu.current.get() != handle {
-        return;
-    }
-    if handle.is_some() {
+    if let EndedMenu::Request(handle) = ended {
+        if menu.current.get() != Some(handle) {
+            return Ok(());
+        }
         menu.cancelled.set(true);
     }
     let parked = menu.pending.borrow_mut().take();
     if let Some(parked) = parked {
-        parked.on_selected.resolve(MENU_DISMISSED);
+        parked.on_selected.resolve(MenuOutcome::Dismissed);
     }
-    if menu.tracking.get()
-        && let Err(e) = unsafe { EndMenu() }
-    {
-        tracing::error!(target: "platform", "context menu: EndMenu: {e}");
+    if menu.tracking.get() {
+        unsafe { EndMenu() }?;
     }
+    Ok(())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -161,6 +167,10 @@ pub(crate) enum MenuTrackError {
     Anchor(#[from] Unrepresentable),
     #[error(transparent)]
     Win32(#[from] windows::core::Error),
+    #[error("scale: {0}")]
+    Scale(#[from] WindowStateError),
+    #[error("the window could not come to the foreground")]
+    Foreground,
     #[error("{tracked}; DestroyMenu: {destroy}")]
     Unwound {
         tracked: Box<MenuTrackError>,
@@ -176,7 +186,7 @@ fn track_pending(
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
         Err(source) => {
-            pending.on_selected.resolve(MENU_DISMISSED);
+            pending.on_selected.resolve(MenuOutcome::Dismissed);
             return Err(source.into());
         }
     };
@@ -185,8 +195,8 @@ fn track_pending(
     let destroyed = unsafe { DestroyMenu(menu) };
     let cancelled = window.menu.cancelled.replace(false);
     let picked = match tracked.as_ref() {
-        Ok(Some(picked)) if !cancelled => *picked,
-        _ => MENU_DISMISSED,
+        Ok(picked) if !cancelled => *picked,
+        _ => MenuOutcome::Dismissed,
     };
     pending.on_selected.resolve(picked);
     match (tracked, destroyed) {
@@ -205,45 +215,57 @@ fn track(
     hwnd: HWND,
     menu: HMENU,
     pending: &Pending,
-) -> Result<Option<c_int>, MenuTrackError> {
+) -> Result<MenuOutcome, MenuTrackError> {
     for item in &pending.items {
-        if item.separator {
+        let MenuItem::Command { id, label, enabled } = item else {
             unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }?;
             continue;
-        }
-        if item.id <= 0 {
+        };
+        if id.get() <= NO_COMMAND {
             continue;
         }
-        let flags = if item.enabled {
+        let flags = if *enabled {
             MF_STRING
         } else {
             MF_STRING | MF_GRAYED
         };
-        let label = wide(&item.label);
+        let label = wide(label);
         unsafe {
             AppendMenuW(
                 menu,
                 flags,
-                item.id as usize,
+                id.get() as usize,
                 PCWSTR::from_raw(label.as_ptr()),
             )
         }?;
     }
 
-    let scale = window.scale();
+    let scale = window.scale()?;
     let mut pt = POINT {
         x: scale.to_physical(pending.x)?,
         y: scale.to_physical(pending.y)?,
     };
     unsafe { ClientToScreen(hwnd, &mut pt) }.ok()?;
 
-    let _ = unsafe { SetForegroundWindow(hwnd) };
+    if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+        return Err(MenuTrackError::Foreground);
+    }
 
     window.menu.cancelled.set(false);
     window.menu.tracking.set(true);
     let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON;
-    let picked = unsafe { TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None) };
+    let (picked, refused) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let picked = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, hwnd, None);
+        (picked, GetLastError())
+    };
     window.menu.tracking.set(false);
+    if picked.0 == NO_COMMAND {
+        refused.ok()?;
+    }
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }?;
-    Ok((picked.0 != NO_COMMAND).then_some(picked.0))
+    Ok(match picked.0 {
+        NO_COMMAND => MenuOutcome::Dismissed,
+        id => MenuOutcome::Chosen(MenuItemId::new(id)),
+    })
 }

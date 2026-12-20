@@ -1,14 +1,13 @@
 //! Per-user filesystem locations.
 //!
-//! - Linux: XDG Base Directory (config/cache/state) with `$HOME` fallback.
+//! - Linux: XDG Base Directory (config/cache/state).
 //! - macOS: `~/.config` for config (matches existing installs), `~/Library`
 //!   for cache/logs.
 //! - Windows: `%APPDATA%` for config, `%LOCALAPPDATA%` for cache/logs.
 //!
-//! Each directory getter creates the directory (and parents) if missing
-//! before returning.
+//! Every directory is looked up through [`Directories`], which creates it (and
+//! its parents) if missing before returning it.
 
-use parking_lot::{Mutex, MutexGuard};
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -16,45 +15,31 @@ use std::path::{Path, PathBuf};
 
 const APP_DIR_NAME: &str = "jellium-desktop";
 const LOG_FILE_NAME: &str = "jellium-desktop.log";
+const DEFAULT_LOG_TO_FILE: bool = cfg!(not(target_os = "linux"));
 
-struct Overrides {
-    config_dir: Option<PathBuf>,
-    cache_dir: Option<PathBuf>,
+/// The directories this process keeps its files in: the ones the command line
+/// names, and the user's own for the rest.
+#[derive(Clone, Debug)]
+pub struct Directories {
+    config: Option<PathBuf>,
+    cache: Option<PathBuf>,
 }
 
-static OVERRIDES: Mutex<Overrides> = Mutex::new(Overrides {
-    config_dir: None,
-    cache_dir: None,
-});
+struct NoDirectory;
 
-fn overrides() -> MutexGuard<'static, Overrides> {
-    OVERRIDES.lock()
-}
-
-pub fn set_config_dir_override(path: PathBuf) {
-    overrides().config_dir = Some(path);
-}
-
-pub fn set_cache_dir_override(path: PathBuf) {
-    overrides().cache_dir = Some(path);
-}
-
-#[cfg(not(windows))]
-fn env_or(var: &str, fallback: &str) -> String {
-    match std::env::var(var) {
-        Ok(v) if !v.is_empty() => v,
-        _ => fallback.to_string(),
+impl From<NoDirectory> for io::Error {
+    fn from(_: NoDirectory) -> Self {
+        Self::new(
+            io::ErrorKind::NotFound,
+            "the user has no home directory to keep files in",
+        )
     }
 }
 
-#[cfg(not(windows))]
-fn home() -> String {
-    env_or("HOME", "/tmp")
-}
-
-fn ensure(path: PathBuf) -> PathBuf {
-    let _ = fs::create_dir_all(&path);
-    path
+fn ensure(path: PathBuf) -> io::Result<PathBuf> {
+    fs::create_dir_all(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("create {}: {e}", path.display())))?;
+    Ok(path)
 }
 
 /// # Errors
@@ -86,48 +71,92 @@ pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     }
 }
 
-#[must_use]
-pub fn config_dir() -> PathBuf {
-    let overridden = overrides().config_dir.clone();
-    if let Some(path) = overridden {
-        return ensure(path);
+impl Directories {
+    /// `config` and `cache` are the directories the command line names; `None`
+    /// leaves the user's own.
+    #[must_use]
+    pub const fn new(config: Option<PathBuf>, cache: Option<PathBuf>) -> Self {
+        Self { config, cache }
     }
-    ensure(imp::config_base().join(APP_DIR_NAME))
-}
 
-#[must_use]
-pub fn cache_dir() -> PathBuf {
-    let overridden = overrides().cache_dir.clone();
-    if let Some(path) = overridden {
-        return ensure(path);
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn config_dir(&self) -> io::Result<PathBuf> {
+        match &self.config {
+            Some(config) => ensure(config.clone()),
+            None => ensure(imp::config_base()?.join(APP_DIR_NAME)),
+        }
     }
-    ensure(imp::cache_base().join(APP_DIR_NAME))
-}
 
-#[must_use]
-pub fn log_dir() -> PathBuf {
-    ensure(imp::log_dir_path())
-}
-
-#[must_use]
-pub fn mpv_home() -> PathBuf {
-    ensure(config_dir().join("mpv"))
-}
-
-/// # Errors
-/// Fails when `XDG_RUNTIME_DIR` is unset and the `/tmp` fallback cannot be
-/// created or is not a private directory owned by this user.
-#[cfg(unix)]
-pub fn runtime_dir() -> io::Result<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return Ok(ensure(PathBuf::from(dir)));
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn cache_dir(&self) -> io::Result<PathBuf> {
+        match &self.cache {
+            Some(cache) => ensure(cache.clone()),
+            None => ensure(imp::cache_base()?.join(APP_DIR_NAME)),
+        }
     }
-    private_dir(PathBuf::from(format!(
-        "/tmp/{APP_DIR_NAME}-{}",
-        nix::unistd::getuid()
-    )))
+
+    /// # Errors
+    /// Fails when the user has no home directory or the directory cannot be
+    /// created.
+    pub fn log_dir(&self) -> io::Result<PathBuf> {
+        ensure(imp::log_dir_path()?)
+    }
+
+    /// # Errors
+    /// Fails when [`Self::config_dir`] fails or the directory cannot be created.
+    pub fn mpv_home(&self) -> io::Result<PathBuf> {
+        ensure(self.config_dir()?.join("mpv"))
+    }
+
+    /// # Errors
+    /// Fails when the directory `XDG_RUNTIME_DIR` names cannot be created, or it
+    /// is unset and the `/tmp` directory that stands in for it cannot be created
+    /// or is not a private directory owned by this user.
+    #[cfg(unix)]
+    pub fn runtime_dir(&self) -> io::Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !dir.is_empty()
+        {
+            return ensure(PathBuf::from(dir));
+        }
+        private_dir(PathBuf::from(format!(
+            "/tmp/{APP_DIR_NAME}-{}",
+            nix::unistd::getuid()
+        )))
+    }
+
+    /// # Errors
+    /// On Unix, fails when [`Self::runtime_dir`] fails.
+    pub fn instance_listener_path(&self, id: impl std::fmt::Display) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        {
+            Ok(self.runtime_dir()?.join(format!("{APP_DIR_NAME}-{id}")))
+        }
+        #[cfg(windows)]
+        {
+            Ok(PathBuf::from(format!(r"\\.\pipe\{APP_DIR_NAME}-{id}")))
+        }
+    }
+
+    /// # Errors
+    /// Fails when [`Self::log_dir`] fails.
+    pub fn log_path(&self) -> io::Result<PathBuf> {
+        Ok(self.log_dir()?.join(LOG_FILE_NAME))
+    }
+
+    /// Where logs go when no log file was requested explicitly. Linux: `None` —
+    /// stderr/journalctl is the norm. macOS/Windows: GUI processes have no
+    /// user-visible stderr, so default to the platform log file.
+    ///
+    /// # Errors
+    /// Fails when [`Self::log_path`] fails.
+    pub fn default_log_file(&self) -> io::Result<Option<PathBuf>> {
+        DEFAULT_LOG_TO_FILE.then(|| self.log_path()).transpose()
+    }
 }
 
 /// `/tmp` is world-writable and the name is predictable, so a squatter can
@@ -151,31 +180,6 @@ fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
         ));
     }
     Ok(path)
-}
-
-/// # Errors
-/// On Unix, fails when [`runtime_dir`] fails.
-pub fn instance_listener_path(id: impl std::fmt::Display) -> io::Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        Ok(runtime_dir()?.join(format!("{APP_DIR_NAME}-{id}")))
-    }
-    #[cfg(windows)]
-    {
-        Ok(PathBuf::from(format!(r"\\.\pipe\{APP_DIR_NAME}-{id}")))
-    }
-}
-
-#[must_use]
-pub fn log_path() -> PathBuf {
-    log_dir().join(LOG_FILE_NAME)
-}
-
-/// Where logs go when no log file was requested explicitly. Linux: `None` —
-/// stderr/journalctl is the norm. macOS/Windows: GUI processes have no
-/// user-visible stderr, so default to the platform log file.
-pub fn default_log_file() -> Option<PathBuf> {
-    imp::DEFAULT_LOG_TO_FILE.then(log_path)
 }
 
 #[cfg_attr(target_os = "linux", path = "imp_linux.rs")]

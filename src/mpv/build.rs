@@ -4,7 +4,9 @@
 //!   1. `JFN_MPV_INCLUDE_DIR` env override (set by xtask during in-tree build;
 //!      macOS and Windows only).
 //!   2. `EXTERNAL_MPV_DIR` env override.
-//!   3. pkg-config `mpv` (system install / `/opt/jellium-desktop/libmpv`).
+//!   3. pkg-config `mpv` (system install / `/opt/jellium-desktop/libmpv`),
+//!      asked only when neither override names a directory. Its failure is the
+//!      build's failure, except where the vendored header stands in for it.
 //!   4. Vendored `third_party/mpv/include` (macOS and Windows only).
 //!
 //! Linkage: `JFN_MPV_LIB_DIR` (in-tree meson build dir; macOS and Windows only)
@@ -85,15 +87,14 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
     println!("cargo:rerun-if-env-changed=EXTERNAL_AVCODEC_DIR");
 
     let mut include_dirs: Vec<PathBuf> = Vec::new();
-    let mut linked_via_pkgconfig = false;
 
-    if let Ok(dir) = env::var("EXTERNAL_AVCODEC_DIR") {
+    if let Some(dir) = env::var_os("EXTERNAL_AVCODEC_DIR") {
         let root = PathBuf::from(&dir);
         include_dirs.push(root.join("include"));
         let libdir = root.join("lib");
         println!("cargo:rustc-link-search=native={}", libdir.display());
         println!("cargo:rustc-link-lib=avcodec");
-    } else if let Ok(dir) = env::var("EXTERNAL_MPV_DIR") {
+    } else if let Some(dir) = env::var_os("EXTERNAL_MPV_DIR") {
         // Windows ps1 copies libavcodec/libavutil headers next to mpv
         // headers and emits an avcodec.lib import library alongside
         // mpv.lib. Detect that layout and reuse it.
@@ -110,9 +111,7 @@ fn generate_avcodec_bindings() -> BuildResult<()> {
     if include_dirs.is_empty() {
         let lib = pkg_config::Config::new().probe("libavcodec")?;
         include_dirs.extend(lib.include_paths.iter().cloned());
-        linked_via_pkgconfig = true;
     }
-    let _ = linked_via_pkgconfig;
 
     let header_dir = include_dirs
         .iter()
@@ -166,38 +165,44 @@ fn resolve_paths() -> BuildResult<(Vec<PathBuf>, bool)> {
     let submodule = cfg!(any(target_os = "macos", target_os = "windows"));
 
     if submodule {
-        if let Ok(dir) = env::var("JFN_MPV_INCLUDE_DIR") {
+        if let Some(dir) = env::var_os("JFN_MPV_INCLUDE_DIR") {
             includes.push(PathBuf::from(dir));
         }
 
-        if let Ok(dir) = env::var("JFN_MPV_LIB_DIR") {
-            println!("cargo:rustc-link-search=native={dir}");
+        if let Some(dir) = env::var_os("JFN_MPV_LIB_DIR") {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                PathBuf::from(dir).display()
+            );
         }
     }
 
-    if let Ok(dir) = env::var("EXTERNAL_MPV_DIR") {
+    if let Some(dir) = env::var_os("EXTERNAL_MPV_DIR") {
         let root = PathBuf::from(&dir);
         includes.push(root.join("include"));
         let libdir = root.join("lib");
         println!("cargo:rustc-link-search=native={}", libdir.display());
     }
 
-    if let Ok(lib) = pkg_config::Config::new()
-        .atleast_version("0.37")
-        .probe("mpv")
-    {
-        for p in &lib.include_paths {
-            includes.push(p.clone());
-        }
-        linked = true;
-    }
-
-    // Vendored fallback (header-only — does not configure linkage).
+    // Header-only: it does not configure linkage.
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let vendored = manifest.join("../../third_party/mpv/include");
-    if submodule && vendored.exists() {
-        includes.push(vendored);
+    let vendored = (submodule && vendored.try_exists()?).then_some(vendored);
+
+    if includes.is_empty() {
+        let probed = pkg_config::Config::new()
+            .atleast_version("0.37")
+            .probe("mpv");
+        match (probed, &vendored) {
+            (Ok(lib), _) => {
+                includes.extend(lib.include_paths);
+                linked = true;
+            }
+            (Err(error), None) => return Err(error.into()),
+            (Err(_), Some(_)) => {}
+        }
     }
+    includes.extend(vendored);
 
     Ok((includes, linked))
 }

@@ -1,6 +1,6 @@
 //! Hwdec mode policy: which mpv hardware-decode backends each OS offers.
 
-pub const HWDEC_DEFAULT: &str = "no";
+const HWDEC_DEFAULT: &str = "no";
 
 #[expect(
     dead_code,
@@ -54,9 +54,6 @@ impl serde::Serialize for Hwdec {
 
 impl<'de> serde::Deserialize<'de> for Hwdec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Owned, not borrowed: settings.json is read through `lenient`,
-        // which hands over an owned `serde_json::Value`, and a borrowed
-        // `&str` cannot come out of one, so every saved mode was dropped.
         let value = String::deserialize(deserializer)?;
         value.parse().map_err(serde::de::Error::custom)
     }
@@ -117,17 +114,23 @@ mod tests {
         );
     }
 
-    /// settings.json is read through `lenient` (an owned `serde_json::Value`),
-    /// so a saved mode must survive that path and garbage must still be ignored.
     #[test]
     fn saved_mode_survives_settings_load() {
-        let load = |json: &str| {
-            serde_json::from_str::<crate::SettingsFile>(json)
-                .expect("valid json")
-                .hwdec
-                .map(Hwdec::as_str)
-        };
-        assert_eq!(load(r#"{"hwdec":"auto"}"#), Some("auto"));
-        assert_eq!(load(r#"{"hwdec":"garbage"}"#), None);
+        let settings =
+            serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"auto"}"#).expect("valid json");
+        assert_eq!(settings.hwdec.map(Hwdec::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn an_unknown_saved_mode_fails_the_settings_load() {
+        let error = serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"garbage"}"#)
+            .map(|settings| settings.hwdec)
+            .expect_err("an unknown mode fails the load");
+        assert!(
+            error
+                .to_string()
+                .starts_with("'garbage' is not a hardware-decode mode this OS offers"),
+            "{error}"
+        );
     }
 }

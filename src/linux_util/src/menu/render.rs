@@ -98,11 +98,10 @@ impl Layout {
             .map(|r| r.item)
     }
 
-    pub fn step(&self, active: i32, forward: bool) -> i32 {
+    pub fn step(&self, active: Option<usize>, forward: bool) -> Option<usize> {
         if self.selectable.is_empty() {
-            return -1;
+            return None;
         }
-        let active = usize::try_from(active).ok();
         let pos = self.selectable.iter().position(|&i| Some(i) == active);
         let next = match pos {
             Some(p) if forward => (p + 1) % self.selectable.len(),
@@ -110,7 +109,7 @@ impl Layout {
             None if forward => 0,
             None => self.selectable.len() - 1,
         };
-        i32::try_from(self.selectable[next]).unwrap_or(-1)
+        Some(self.selectable[next])
     }
 }
 
@@ -169,9 +168,9 @@ pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentabl
 
     let mut max_text = MIN_W.mul_add(s, -text_w_budget);
     for it in items {
-        if !it.separator {
+        if let MenuItem::Command { label, .. } = it {
             max_text = max_text.max(
-                Fonts::shape(&it.label, font_px)
+                Fonts::shape(label, font_px)
                     .layout_runs()
                     .map(|r| r.line_w)
                     .fold(0.0_f32, f32::max),
@@ -184,15 +183,18 @@ pub fn layout(items: &[MenuItem], scale: Scale) -> Result<Layout, Unrepresentabl
     let mut selectable = Vec::new();
     let mut y = pad_y;
     for (i, it) in items.iter().enumerate() {
-        let h = if it.separator { sep_h } else { row_h };
+        let (h, separator, enabled) = match it {
+            MenuItem::Separator => (sep_h, true, false),
+            MenuItem::Command { enabled, .. } => (row_h, false, *enabled),
+        };
         rows.push(Row {
             item: i,
             y,
             h,
-            separator: it.separator,
-            enabled: it.enabled,
+            separator,
+            enabled,
         });
-        if !it.separator && it.enabled {
+        if enabled {
             selectable.push(i);
         }
         y += h;
@@ -212,7 +214,7 @@ pub fn paint(
     fonts: &mut Fonts,
     layout: &Layout,
     items: &[MenuItem],
-    active: i32,
+    active: Option<usize>,
 ) -> Option<Pixmap> {
     let s = layout.scale.as_f32();
     let palette = *PALETTE.lock();
@@ -241,8 +243,7 @@ pub fn paint(
     let pad_x = PAD_X * s;
     let font_px = FONT_PX * s;
     for row in &layout.rows {
-        let it = &items[row.item];
-        if row.separator {
+        let MenuItem::Command { label, enabled, .. } = &items[row.item] else {
             if let Some(rect) = Rect::from_xywh(
                 pad_x,
                 row.y as f32 + row.h as f32 / 2.0,
@@ -254,9 +255,9 @@ pub fn paint(
                 pm.fill_rect(rect, &p, Transform::identity(), None);
             }
             continue;
-        }
+        };
 
-        if usize::try_from(active).is_ok_and(|active| active == row.item)
+        if active == Some(row.item)
             && let Some(rect) = Rect::from_xywh(1.0, row.y as f32, w - 2.0, row.h as f32)
         {
             let mut p = Paint::default();
@@ -264,13 +265,13 @@ pub fn paint(
             pm.fill_rect(rect, &p, Transform::identity(), None);
         }
 
-        let color = glyph(if it.enabled {
+        let color = glyph(if *enabled {
             palette.text
         } else {
             palette.text_disabled
         });
         let baseline_y = row.y as f32 + (row.h as f32 - font_px) / 2.0;
-        draw_text(fonts, &mut pm, &it.label, font_px, pad_x, baseline_y, color);
+        draw_text(fonts, &mut pm, label, font_px, pad_x, baseline_y, color);
     }
 
     Some(pm)

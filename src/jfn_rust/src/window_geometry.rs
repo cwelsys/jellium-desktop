@@ -3,59 +3,53 @@
 //! Live state comes from one [`WindowSource`] — Wayland reads native compositor
 //! state, mpv-backed backends (macOS / Windows / X11) read mpv ingest.
 
-use std::sync::OnceLock;
-
 use jfn_platform_abi::{
-    BootGeometry, LogicalSize, PlacedGeometry, Platform, Scale, Unrepresentable, WindowGeometry,
-    WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
+    BootGeometry, LogicalSize, PlacedGeometry, Platform, PlatformError, Scale, Unrepresentable,
+    WindowGeometry, WindowPlacement, WindowSource, WindowStateError, geometry::ClampError,
 };
 
 use jfn_config::JfnWindowGeometry;
+use jfn_playback::ScreenMode;
 
 const DEFAULT_LOGICAL: LogicalSize = LogicalSize { w: 1600, h: 900 };
 
-fn plat() -> &'static dyn Platform {
-    // SAFETY: geometry wiring is owned by the app boot/run/teardown sequence.
-    unsafe { jfn_platform_abi::get() }
-}
-
 /// Owns the boot→live→persist lifecycle for window geometry.
 pub struct WindowGeometryController {
-    source: &'static dyn WindowSource,
+    platform: &'static dyn Platform,
 }
 
 impl WindowGeometryController {
-    fn new() -> Self {
-        Self {
-            source: plat().window_owner().source(),
-        }
-    }
-
-    pub fn source(&self) -> &dyn WindowSource {
-        self.source
+    pub const fn new(platform: &'static dyn Platform) -> Self {
+        Self { platform }
     }
 
     /// Resolve saved config into typed boot geometry, sourcing the display
     /// scale + clamp from the platform.
-    pub fn boot() -> Result<BootGeometry, BootGeometryError> {
-        let g = jfn_config::window_geometry();
-        let scale = plat().display_scale(g.placement.as_ref().map(WindowPlacement::position));
-        resolve_boot(g, scale, |w| plat().clamp_window_geometry(w))
+    pub fn boot(&self, g: JfnWindowGeometry) -> Result<BootGeometry, BootGeometryError> {
+        let scale = self
+            .platform
+            .display_scale(g.placement.as_ref().map(WindowPlacement::position))?;
+        resolve_boot(g, scale, |w| self.platform.clamp_window_geometry(w))
     }
 
-    /// Read live state and write it back to config. Called at teardown before
-    /// any thread-join that could hang.
-    pub fn persist(&self) -> Result<(), WindowStateError> {
-        let was_max_before_fs =
-            jfn_playback::browser_sink::jfn_playback_was_maximized_before_fullscreen();
-        if let Some(g) = geometry_to_persist(
-            self.source(),
-            jfn_config::window_geometry(),
-            was_max_before_fs,
-        )? {
-            jfn_config::set_window_geometry(g);
-        }
-        Ok(())
+    /// Reads live state into the geometry to save in place of `saved`; `None`
+    /// leaves `saved` as it is. Called at teardown before any thread-join that
+    /// could hang.
+    pub fn at_exit(
+        &self,
+        saved: JfnWindowGeometry,
+        screen: ScreenMode,
+    ) -> Result<Option<JfnWindowGeometry>, WindowStateError> {
+        geometry_to_persist(
+            self.platform.window_owner().source(),
+            saved,
+            matches!(
+                screen,
+                ScreenMode::Fullscreen {
+                    was_maximized: true
+                }
+            ),
+        )
     }
 }
 
@@ -89,20 +83,17 @@ fn resolve_boot(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum BootGeometryError {
     #[error(transparent)]
+    DisplayScale(#[from] PlatformError),
+    #[error(transparent)]
     Size(#[from] Unrepresentable),
-    #[error("not clamped on-screen: {error}")]
+    #[error("{unclamped:?} not clamped on-screen: {error}")]
     Clamp {
         error: ClampError,
         unclamped: BootGeometry,
     },
-}
-
-pub fn controller() -> &'static WindowGeometryController {
-    static CONTROLLER: OnceLock<WindowGeometryController> = OnceLock::new();
-    CONTROLLER.get_or_init(WindowGeometryController::new)
 }
 
 fn geometry_to_persist(
@@ -325,8 +316,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.position()))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900, None)))
+            Some((LOGICAL_720, PHYSICAL_900, None))
         );
     }
 
@@ -341,8 +333,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900)))
+            Some((LOGICAL_720, PHYSICAL_900))
         );
     }
 
@@ -356,8 +349,9 @@ mod tests {
             Scale::from_f64(1.25).map(|scale| {
                 resolve_boot(saved, scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical(), boot.scale() == scale))
+                    .unwrap()
             }),
-            Some(Ok((LOGICAL_720, PHYSICAL_900, true)))
+            Some((LOGICAL_720, PHYSICAL_900, true))
         );
     }
 
@@ -367,8 +361,9 @@ mod tests {
             Scale::from_f64(2.0).map(|scale| {
                 resolve_boot(JfnWindowGeometry::default(), scale, |w| Ok(w.on_primary()))
                     .map(|boot| (boot.logical(), boot.physical()))
+                    .unwrap()
             }),
-            Some(Ok((DEFAULT_LOGICAL, PhysicalSize { w: 3200, h: 1800 })))
+            Some((DEFAULT_LOGICAL, PhysicalSize { w: 3200, h: 1800 }))
         );
     }
 
@@ -385,8 +380,8 @@ mod tests {
             Ok::<_, ClampError>(w.on_primary())
         };
         assert_eq!(
-            resolve_boot(saved, Scale::ONE, clamp).map(|boot| boot.position()),
-            Ok(Some(WindowPos { x: -1920, y: -40 }))
+            resolve_boot(saved, Scale::ONE, clamp).unwrap().position(),
+            Some(WindowPos { x: -1920, y: -40 })
         );
         assert_eq!(seen.get(), Some(WindowPos { x: -1920, y: -40 }));
     }
@@ -401,8 +396,9 @@ mod tests {
         let clamp = |w: &WindowGeometry| clamp_to_screen(w, |n| Ok(second_screen(n)), || Ok(None));
         assert_eq!(
             resolve_boot(saved, Scale::ONE, clamp)
-                .map(|boot| (boot.position(), boot.mpv_screen().cloned())),
-            Ok((Some(WindowPos { x: 100, y: 50 }), Some(MpvScreen::Index(1))))
+                .map(|boot| (boot.position(), boot.mpv_screen().cloned()))
+                .unwrap(),
+            (Some(WindowPos { x: 100, y: 50 }), Some(MpvScreen::Index(1)))
         );
     }
 
@@ -426,7 +422,7 @@ mod tests {
         };
         let unclamped = match resolve_boot(saved, Scale::ONE, failing_clamp) {
             Err(BootGeometryError::Clamp { unclamped, .. }) => Some(unclamped),
-            Ok(_) | Err(BootGeometryError::Size(_)) => None,
+            Ok(_) | Err(BootGeometryError::Size(_) | BootGeometryError::DisplayScale(_)) => None,
         };
         assert_eq!(
             unclamped.map(|boot| (boot.position(), boot.mpv_screen().cloned())),
@@ -454,8 +450,9 @@ mod tests {
         // Next boot off that saved state comes up maximized at the prior size.
         assert_eq!(
             resolve_boot(saved, Scale::ONE, |w| Ok(w.on_primary()))
-                .map(|boot| (boot.maximized(), boot.logical())),
-            Ok((true, LOGICAL_720))
+                .map(|boot| (boot.maximized(), boot.logical()))
+                .unwrap(),
+            (true, LOGICAL_720)
         );
     }
 }

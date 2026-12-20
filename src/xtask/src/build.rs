@@ -27,7 +27,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
 
     // Cargo invocation — mirror the env CMake passes today.
     let target_dir = out.join("cargo-target");
-    let manifest = paths::repo_root()
+    let manifest = paths::repo_root()?
         .join("src")
         .join("jfn_rust")
         .join("Cargo.toml");
@@ -57,7 +57,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
     // Single source of truth for the embedded commit hash. xtask always runs
     // (never cargo-cached), so it recomputes every build; the build scripts
     // read these via cargo:rerun-if-env-changed for exact invalidation.
-    let (git_hash, git_dirty) = version::git_info();
+    let (git_hash, git_dirty) = version::git_info()?;
     cmd.env("JFN_GIT_HASH", git_hash.unwrap_or_default());
     cmd.env("JFN_GIT_DIRTY", if git_dirty { "1" } else { "0" });
 
@@ -69,7 +69,7 @@ pub fn run(args: &BuildArgs) -> Result<()> {
         cmd.env_remove("EXTERNAL_MPV_DIR");
         cmd.env(
             "JFN_MPV_INCLUDE_DIR",
-            paths::mpv_source_dir().join("include"),
+            paths::mpv_source_dir()?.join("include"),
         );
         cmd.env("JFN_MPV_LIB_DIR", &mpv_info.build_dir);
     }
@@ -111,6 +111,5 @@ pub fn run(args: &BuildArgs) -> Result<()> {
 
     crate::platform::stage_cef(&out, &cef_info)?;
     crate::platform::stage_mpv(&out, &mpv_info, used_external_mpv, &bin_dst)?;
-    crate::platform::stage_mpv_scripts(&out)?;
     Ok(())
 }
